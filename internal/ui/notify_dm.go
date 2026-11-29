@@ -445,9 +445,19 @@ func (b *backend) noteDNDIgnored(ch, ts string) bool { return b.noteIgnoreDND[ch
 // isn't shown again (noteWasShown), and the other holds still apply, so a
 // held-back one is the only kind that can show.
 func (b *backend) noteDNDOverride(a *App, ev core.Event) {
+	if held, ok := b.noteDNDOverrideHeld(ev); ok {
+		b.maybeNotify(a, held)
+	}
+}
+
+// noteDNDOverrideHeld is noteDNDOverride's bookkeeping: the held message to
+// decide again with DND ignored, and whether there is one (ok). Each
+// path decides it through its own flow (the foreground's maybeNotify,
+// a background session's submit).
+func (b *backend) noteDNDOverrideHeld(ev core.Event) (core.Event, bool) {
 	k := ev.Channel + "/" + ev.TS
 	if ev.Channel == "" || ev.TS == "" || b.noteIgnoreDND[k] {
-		return
+		return core.Event{}, false
 	}
 	held, kept := b.noteDNDHeld[k]
 	if m, found := b.core.HeldMessage(ev.Channel, ev.TS); found {
@@ -458,7 +468,7 @@ func (b *backend) noteDNDOverride(a *App, ev core.Event) {
 		held = core.Event{Type: "message", Channel: ev.Channel, TS: m.TS, ThreadTS: m.ThreadTS, UserID: m.User,
 			Msg: &m, Reply: m.ThreadTS != "" && m.ThreadTS != m.TS, Mention: b.core.MentionsViewer(&m), ConvKind: kind}
 	} else if !kept {
-		return // Slack's getMessage finds nothing to show
+		return core.Event{}, false // Slack's getMessage finds nothing to show
 	}
 	if b.noteIgnoreDND == nil {
 		b.noteIgnoreDND = map[string]bool{}
@@ -469,7 +479,7 @@ func (b *backend) noteDNDOverride(a *App, ev core.Event) {
 	}
 	b.noteIgnoreDNDOrder = append(b.noteIgnoreDNDOrder, k)
 	b.noteIgnoreDND[k] = true
-	b.maybeNotify(a, held)
+	return held, true
 }
 
 // noteMissingText is extractTextFromMessage's last line, for a message

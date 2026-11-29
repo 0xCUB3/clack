@@ -40,6 +40,7 @@ type App struct {
 	topMem    topMembers // the channels' first members (membershipOrdered, code_card.go)
 	acs       acState    // the composer autocomplete's frecency, model and history (autocomplete.go)
 	ready     chan struct{}
+	life      bootLife      // Boot's and ServeOffline's one-time start (boot_once.go)
 	warm      warmState     // the warm boot: boot data, DataReady, the header cache (warmboot.go)
 	recent    recentSnap    // RecentSnapshot's (snapshot_recent.go)
 	sbPeople  sidebarPeople // the sidebar's DM people at the last snapshot (members.go)
@@ -670,10 +671,9 @@ func (a *App) once(key string, f func() error) error {
 
 // ---- boot ----
 
-// Boot loads everything the sidebar needs in parallel, then starts the
-// realtime connection and background prefetch. It logs timings only.
-func (a *App) Boot(ctx context.Context) error {
-	defer close(a.ready)
+// boot is Boot's work, which runs once per App (boot_once.go).
+func (a *App) boot(ctx context.Context) error {
+	defer a.closeReady()
 	defer a.markDataReady() // a cold start's data is in (or Boot failed: what core holds is all there is)
 	t0 := time.Now()
 	// meta.json (the user directory, 65k emoji, usergroups) decodes

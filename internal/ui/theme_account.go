@@ -131,6 +131,7 @@ func (a *App) setAccountTheme(t theme.IATheme) {
 		n.gradients = true
 	}
 	a.setAcct(n)
+	sess, c := a.data, a.Core() // the workspace this change is made in
 	args := map[string]any{}
 	_ = json.Unmarshal([]byte(t.JSON()), &args)
 	args["mode"] = map[bool]string{true: "dark", false: "light"}[a.th.Dark]
@@ -141,9 +142,9 @@ func (a *App) setAccountTheme(t theme.IATheme) {
 		if !ok {
 			v = t
 		}
-		err := a.writePref(ctx, "ia_theme", v)
+		err := writePrefIn(c, ctx, "ia_theme", v)
 		if err != nil {
-			a.Post(func() {
+			a.sessionPost(sess, func() {
 				a.setAcct(old)
 				log.Printf("ui: users.prefs.set theme: %v", err) // setIaThemePrefByApi logs "users.prefs.set failed to write new theme preferences", no toast
 			})
@@ -162,12 +163,13 @@ func (a *App) setWindowGradients(on bool) {
 	}
 	n.gradients = on
 	a.setAcct(n)
+	sess, c := a.data, a.Core() // the workspace this change is made in
 	a.dispatch("setUserPrefByApi", map[string]any{"pref": "window_background_gradients", "value": on},
 		func(ctx context.Context, args map[string]any) (any, error) {
 			v, _ := args["value"].(bool)
-			err := a.writePref(ctx, "window_background_gradients", v)
+			err := writePrefIn(c, ctx, "window_background_gradients", v)
 			if err != nil {
-				a.Post(func() {
+				a.sessionPost(sess, func() {
 					a.setAcct(old)
 					log.Printf("ui: users.prefs.set: %v", err) // setUserPrefByApi: optimistic, nothing on screen when it fails
 				})
@@ -179,7 +181,13 @@ func (a *App) setWindowGradients(on bool) {
 // writePref is core.SetPref with a timeout (no-op without a backend, e.g.
 // before sign-in).
 func (a *App) writePref(ctx context.Context, name string, v any) error {
-	c := a.Core()
+	return writePrefIn(a.Core(), ctx, name, v)
+}
+
+// writePrefIn writes a pref to the workspace c. A change captures its
+// workspace when it is made, so a write that runs after a switch still goes
+// to the workspace it was made in (no workspace: nothing is written).
+func writePrefIn(c *core.App, ctx context.Context, name string, v any) error {
 	if c == nil {
 		return nil
 	}
@@ -190,6 +198,16 @@ func (a *App) writePref(ctx context.Context, name string, v any) error {
 		log.Printf("ui: users.prefs.set %s: %v", name, err)
 	}
 	return err
+}
+
+// sessionPost runs f on the UI goroutine while b, the workspace a change was
+// made in, is still the open one (backend.post). A change that fails after a
+// switch must not restore the old workspace's state on the new one.
+func (a *App) sessionPost(b *backend, f func()) {
+	if b == nil {
+		return
+	}
+	b.post(a, f)
 }
 
 // ---- light / dark / sync with OS (local, like Slack's localStorage) ----

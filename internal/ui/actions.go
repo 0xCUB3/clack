@@ -261,6 +261,7 @@ func (a *App) signOut() {
 	}
 	a.closeVideos()       // the players go with the session (video.go)
 	composer.CloseClips() // and a clip recording, never into the next session
+	a.failWaitingDetach() // a detach queued for this session
 	if a.data != nil {
 		a.data.signOut()
 		a.data = nil

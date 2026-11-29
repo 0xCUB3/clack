@@ -336,6 +336,9 @@ func main() {
 		saved = ws
 	}
 	hub := newAccountHub(*credsPath, saved)
+	// The background pool (accounts.go): saved accounts other than the live one
+	// stay connected here, and only through the switch hook below.
+	pool := newAccountPool(hub)
 	// A sign-out a crash or error cut short is finished before creds.json is
 	// read. If that fails, startup shows the sign-in screen, never the account.
 	recErr := hub.recoverPending()
@@ -476,6 +479,65 @@ func main() {
 		}
 		s.c.FlushSession()
 	}
+	// Background accounts (background_sessions.go over the pool). The orchestrator
+	// is built now; it starts once the window's workspace has booted (startBackground),
+	// and it is closed, bounded, at shutdown.
+	bgw := &bgWire{hub: hub, pool: pool}
+	// Monitors and the background notification route. Nothing here runs until
+	// startBackground's gate (bgNotifyRoutable) opens.
+	bgSink := &bgOSSink{shown: map[string][]ui.BGActivation{}}
+	bgRoutes := ui.NewBGRoutes(func(t ui.BGActivation) {
+		if acc, ok := resolveAccount(hub.accounts(), t.Account); ok {
+			a.SwitchWorkspace(acc.Creds)
+		}
+	})
+	bgw.mons = newBGMonitors(bgSink, bgRoutes, func(key string) {
+		if bgw.bg != nil {
+			bgw.bg.DropClaims(key)
+		}
+		if err := pool.Drop(key); err != nil {
+			log.Printf("background: %s signed out: %v", key, err)
+		}
+	})
+	if bg, err := newBackgroundSessions(bgDeps{
+		Pool:        pool,
+		Saved:       hub.accounts,
+		Blocked:     hub.blocks,
+		Build:       build,
+		Prepare:     func(s session) { prepareSession(cfg, s) },
+		Activate:    activate,
+		SetRealtime: setSessionRealtime,
+		Boot: func(ctx context.Context, s session) error {
+			err := bootSessionCore(ctx, s)
+			if err == nil {
+				if serr := bgw.mons.start(workspaces.Key(s.c.SessionCreds()), s); serr != nil {
+					log.Printf("background: no monitor: %v", serr)
+				}
+			}
+			return err
+		},
+		NoRealtime: *noRealtime,
+	}); err != nil {
+		log.Printf("background sessions: %v", err)
+	} else {
+		bgw.bg = bg
+	}
+	bgStop := make(chan struct{})
+	stopBG := sync.OnceFunc(func() { close(bgStop) })
+	var bgStarted sync.Once
+	startBackground := func(s session) {
+		bgStarted.Do(func() {
+			if ok, why := bgNotifyRoutable(); !ok {
+				log.Printf("background: sessions stay off: %s", why)
+				return
+			}
+			if bgw.bg != nil {
+				go startAfterBoot(s.svc.Ready(), bgStop, s.svc.BootErr, s.svc.Released, func() { bgw.bg.StartSaved() })
+			}
+		})
+	}
+	// The UI asks before it tears the open session down (SetSwitchHandoff).
+	a.SetSwitchHandoff(bgw.handoff)
 	// attach shows a live session on the UI goroutine: its image cache on
 	// its account's folder, then its UI.
 	attach := func(s session) {
@@ -485,6 +547,8 @@ func main() {
 			return b, err
 		}))
 		a.Attach(s.svc, cacheDir)
+		bgw.noteForeground(s)
+		startBackground(s)
 	}
 	// finish readies a committed session off the UI goroutine, then attaches
 	// it, unless a later sign-in, switch or sign-out has superseded it: then
@@ -517,6 +581,9 @@ func main() {
 		if err != nil {
 			return err
 		}
+		if id, bad := bgw.pooledConflict(c); bad {
+			return errors.New(id.reason())
+		}
 		s, gen, err := hub.signIn(build, c, true) // the sign-in goroutine, not the UI's
 		if err != nil {
 			return err
@@ -524,6 +591,7 @@ func main() {
 		finish(s, gen)
 		return nil
 	}
+	bgw.attach = attach
 	// The saved creds are the live account unless a sign-out for them is
 	// pending (blocks): then the sign-in screen shows, and nothing connects.
 	if err == nil && !hub.blocks(creds) {
@@ -687,6 +755,12 @@ func main() {
 		// the reason and the run record before the instance socket goes: a
 		// Clack started once it's gone makes the record its own
 		logs.Exit(why, time.Second)
+		bgw.mons.stopAll() // before the pool's clients are torn down
+		if bgw.bg != nil {
+			if err := closeBackground(bgw.bg, stopBG, bgShutdownTimeout); err != nil {
+				log.Print(err)
+			}
+		}
 		flushSession()
 		tray.Close()
 		inst.Close()
@@ -884,4 +958,361 @@ func captureCrashes(capture func(header string), sw []string, header string) str
 		return "slick: disable-crashpad/disable-crash-reporter kept for Chromium; Clack uploads no crash reports, so crash.log stays on"
 	}
 	return ""
+}
+
+// ---- background accounts: main's wiring (background_sessions.go over accounts.go's pool) ----
+
+// bgShutdownTimeout bounds shutdown's wait for the background sessions. Their
+// last cookies are saved inside it; past it, Clack exits without them.
+const bgShutdownTimeout = 10 * time.Second
+
+// bgCloser is what closeBackground ends (backgroundSessions).
+type bgCloser interface{ Close() error }
+
+// closeBackground ends the background sessions within d. stop first abandons a
+// start still waiting for the window's boot. A Close that outlasts d is reported.
+func closeBackground(b bgCloser, stop func(), d time.Duration) error {
+	stop()
+	done := make(chan error, 1)
+	go func() { done <- b.Close() }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return fmt.Errorf("the background sessions didn't stop within %v: their last cookies may not have been saved", d)
+	}
+}
+
+// startAfterBoot runs start once the window's core has booted. ready closes on
+// success, failure and release alike, so start runs only when the boot
+// succeeded and the core wasn't released. stop abandons the wait. It reports
+// whether start ran.
+func startAfterBoot(ready <-chan struct{}, stop <-chan struct{}, bootErr func() error, released func() bool, start func()) bool {
+	select {
+	case <-ready:
+	case <-stop:
+		return false
+	}
+	if released() {
+		return false
+	}
+	if err := bootErr(); err != nil {
+		log.Printf("background: not started: the open workspace didn't boot: %v", err)
+		return false
+	}
+	start()
+	return true
+}
+
+// foregroundState is the session the window shows, as attach last set it.
+type foregroundState struct {
+	mu  sync.Mutex
+	ok  bool
+	key string
+	s   session
+}
+
+// set records s as the window's session and returns the key it replaces ("" when none).
+func (f *foregroundState) set(s session, key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prev := ""
+	if f.ok {
+		prev = f.key
+	}
+	f.ok, f.key, f.s = true, key, s
+	return prev
+}
+
+func (f *foregroundState) get() (session, string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.s, f.key, f.ok
+}
+
+// bgWire is main's side of the background accounts. Its handoff runs on the UI
+// goroutine (ui.SetSwitchHandoff); the rest is called from attach, which also
+// runs there.
+type bgWire struct {
+	hub    *accountHub
+	pool   *accountPool
+	bg     *backgroundSessions // nil if the orchestrator couldn't be built
+	fg     foregroundState
+	attach func(session) // main's attach: shows a session in the window
+	mons   *bgMonitors   // one notification monitor per background account
+}
+
+// noteForeground follows the window's session. The claims of the account it
+// leaves go unless the pool took it. The account it shows claims its identities;
+// a conflict is logged and the window keeps running.
+func (w *bgWire) noteForeground(s session) {
+	creds := s.c.SessionCreds()
+	key := workspaces.Key(creds)
+	prev := w.fg.set(s, key)
+	if w.bg == nil {
+		return
+	}
+	if prev != "" && prev != key && !w.pool.Has(prev) {
+		w.bg.DropClaims(prev)
+	}
+	if id, ok := w.bg.NoteLive(creds); !ok {
+		log.Printf("background: %s", id.reason())
+	}
+}
+
+// pooledConflict says whether creds would connect a Grid org+user or a d cookie
+// that a pooled account with another key holds. The window's own account is not
+// a conflict: a switch or sign-in replaces it.
+func (w *bgWire) pooledConflict(c slack.Creds) (identityConflict, bool) {
+	if w.bg == nil {
+		return identityConflict{}, false
+	}
+	key := workspaces.Key(c)
+	type held struct{ id, owner string }
+	var owned []held
+	w.bg.claims.mu.Lock()
+	for _, id := range socketIdentities(c) {
+		if o, ok := w.bg.claims.held[id]; ok && o != key {
+			owned = append(owned, held{id, o})
+		}
+	}
+	w.bg.claims.mu.Unlock()
+	for _, h := range owned {
+		if w.pool.Has(h.owner) {
+			kind, _, _ := strings.Cut(h.id, ":")
+			return identityConflict{Kind: kind, Owner: h.owner}, true
+		}
+	}
+	return identityConflict{}, false
+}
+
+// switchRefusedMsg is what a refused switch says. The open workspace stays open
+// when there was one; otherwise the sign-in card stays.
+func switchRefusedMsg(hadWindow bool) string {
+	if hadWindow {
+		return "Couldn't switch workspaces. Your current workspace is still open."
+	}
+	return "Couldn't switch workspaces. Sign in to continue."
+}
+
+// handoff is the UI's switch hook (ui.SetSwitchHandoff). It runs on the UI
+// goroutine before the open session is torn down. A pooled target is promoted:
+// the window's core (live) is parked in the pool, still running, and the
+// target's session is returned for the window to attach. Any other target goes
+// on as a plain switch, unless it shares a Grid org+user or d cookie with a
+// pooled account, which refuses it. A failed promotion refuses the switch and
+// the window keeps its session.
+func (w *bgWire) handoff(target string, live *core.App) (ui.SwitchOutcome, error) {
+	if !w.pool.Has(target) {
+		if acc, ok := resolveAccount(w.hub.accounts(), target); ok {
+			if id, bad := w.pooledConflict(acc.Creds); bad {
+				return ui.SwitchOutcome{}, errors.New(id.reason())
+			}
+		}
+		return ui.SwitchOutcome{}, nil
+	}
+	var cur session
+	if live != nil {
+		s, _, ok := w.fg.get()
+		if !ok || s.svc != live {
+			return ui.SwitchOutcome{}, errors.New(switchRefusedMsg(true))
+		}
+		cur = s
+	}
+	s, gen, err := w.pool.Promote(target, cur)
+	if err != nil {
+		log.Printf("background: switch to %s refused: %v", target, err)
+		return ui.SwitchOutcome{}, errors.New(switchRefusedMsg(live != nil))
+	}
+	return ui.SwitchOutcome{Taken: true, Attach: func() {
+		if !w.hub.current(gen) {
+			w.hub.discard(s)
+			return
+		}
+		w.moveMonitors(target, cur)
+		w.attach(s)
+	}}, nil
+}
+
+// ---- background notifications: monitors, the OS sink and the click route ----
+
+// errBGNoOSRoute is what the background sink returns when this build can't show
+// a toast through the OS.
+var errBGNoOSRoute = errors.New("no OS notification route for background workspaces")
+
+// bgNotifyRoutable says whether background sessions may start. They may only
+// once a click on a background toast reaches the workspace it came from. It
+// can't yet: on macOS desktop.SetUserNotificationHandler holds one handler, which
+// the open window's notifier also sets (a second setter breaks one side's
+// clicks), and the Windows and Linux notifiers are unexported in package ui, so
+// there is no OS sink to call. Until both are fixed, background sessions and
+// their connections stay off.
+func bgNotifyRoutable() (bool, string) {
+	return false, "a click on a background notification can't reach its workspace yet (one macOS click handler shared with the open window; no exported OS sink for Windows or Linux)"
+}
+
+// bgMonitor is the part of *ui.BGMonitor the manager uses.
+type bgMonitor interface{ Stop() }
+
+// bgMonitors runs one notification monitor per background account. Each
+// account's monitor is the only one for its key; stopAll ends them all and
+// refuses later starts.
+type bgMonitors struct {
+	mu        sync.Mutex
+	stopped   bool
+	live      map[string]bgMonitor
+	startFn   func(ui.BGMonitorConfig) (bgMonitor, error) // ui.StartBGMonitor in production
+	sink      ui.BGSink
+	routes    *ui.BGRoutes
+	signedOut func(key string)
+}
+
+func newBGMonitors(sink ui.BGSink, routes *ui.BGRoutes, signedOut func(string)) *bgMonitors {
+	return &bgMonitors{
+		live: map[string]bgMonitor{}, sink: sink, routes: routes, signedOut: signedOut,
+		startFn: func(cfg ui.BGMonitorConfig) (bgMonitor, error) {
+			m, err := ui.StartBGMonitor(cfg)
+			if err != nil {
+				return nil, err
+			}
+			return m, nil
+		},
+	}
+}
+
+// start monitors the background session s under key. A key that already has a
+// monitor, a stopped manager, or a session without a core starts nothing.
+func (m *bgMonitors) start(key string, s session) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case m.stopped:
+		return errors.New("background monitors are stopped")
+	case s.svc == nil:
+		return errors.New("no core to monitor")
+	case m.live[key] != nil:
+		return fmt.Errorf("%s already has a monitor", key)
+	}
+	// Notifications stay off for this account until its own switch exists
+	// (the window's notifyOn isn't reachable from here).
+	gate := ui.NewBGGate(false)
+	mon, err := m.startFn(ui.BGMonitorConfig{
+		Account: key, Core: s.svc, Sink: m.sink, Routes: m.routes, Gate: gate.Allow,
+		OnLifecycle: func(ev ui.BGLifecycle) {
+			if ev.State == ui.BGAccountSignedOut && m.signedOut != nil {
+				m.signedOut(key)
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	m.live[key] = mon
+	return nil
+}
+
+// stop ends key's monitor, if it has one.
+func (m *bgMonitors) stop(key string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	mon := m.live[key]
+	delete(m.live, key)
+	m.mu.Unlock()
+	if mon != nil {
+		mon.Stop()
+	}
+}
+
+// stopAll ends every monitor and refuses later starts. Shutdown calls it before
+// the pool tears its clients down.
+func (m *bgMonitors) stopAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.stopped = true
+	all := m.live
+	m.live = map[string]bgMonitor{}
+	m.mu.Unlock()
+	for _, mon := range all {
+		mon.Stop()
+	}
+}
+
+// moveMonitors gives the window's monitor to the account it now shows: target's
+// monitor stops, and the session the window let go (parked, still running) gets
+// one. It runs on the UI goroutine, in the handoff's Attach.
+func (w *bgWire) moveMonitors(target string, parked session) {
+	if w.mons == nil {
+		return
+	}
+	w.mons.stop(target)
+	if parked.c != nil && parked.svc != nil {
+		if err := w.mons.start(workspaces.Key(parked.c.SessionCreds()), parked); err != nil {
+			log.Printf("background: no monitor for the window's previous session: %v", err)
+		}
+	}
+}
+
+// bgOSSink shows background toasts through the OS notification center. It
+// records which activation each toast id was shown for, so a click resolves to
+// one account only.
+type bgOSSink struct {
+	mu    sync.Mutex
+	shown map[string][]ui.BGActivation // toast id -> the activations it was shown for
+}
+
+// bgSinkMax bounds the remembered toast ids. Past it the record resets, and a
+// click on a forgotten toast routes nowhere (it fails closed).
+const bgSinkMax = 256
+
+// Show hands t to the OS. Without an OS route (desktop.UserNotificationsAvailable
+// is false: no app bundle, or no route on this platform) it shows nothing and says so.
+func (s *bgOSSink) Show(t ui.BGToast) error {
+	if !desktop.UserNotificationsAvailable() {
+		return errBGNoOSRoute
+	}
+	s.mu.Lock()
+	if len(s.shown) >= bgSinkMax {
+		s.shown = map[string][]ui.BGActivation{}
+	}
+	s.shown[t.ID] = append(s.shown[t.ID], t.Activation)
+	s.mu.Unlock()
+	n := desktop.UserNotification{
+		ID: t.ID, Title: t.Title, Subtitle: t.Workspace, Body: t.Body, GroupID: t.GroupID,
+		Silent: t.SoundFile == "", Sound: t.SoundFile,
+	}
+	desktop.ShowUserNotification(n, func(err error) {
+		if err != nil {
+			log.Printf("notify: background toast not delivered: %v", err)
+		}
+	})
+	return nil
+}
+
+// clickFor resolves a click on toast id to the one background account it was
+// shown for. A toast shown for no account, or for two, resolves to nothing.
+func (s *bgOSSink) clickFor(id string) (ui.BGClick, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	acts := s.shown[id]
+	if len(acts) != 1 {
+		return ui.BGClick{}, false
+	}
+	return ui.BGClick{Account: acts[0].Account, ID: id, Team: acts[0].Team}, true
+}
+
+// routeBGClick routes an OS click on a background toast to its account's
+// workspace. It reports false when the click doesn't name exactly one account
+// or the registry didn't issue it.
+func routeBGClick(s *bgOSSink, routes *ui.BGRoutes, ev desktop.UserNotificationEvent) bool {
+	c, ok := s.clickFor(ev.ID)
+	return ok && routes.Activate(c)
 }

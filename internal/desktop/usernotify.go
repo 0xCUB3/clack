@@ -1,8 +1,11 @@
 package desktop
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // macOS notifications through UNUserNotificationCenter, the way Electron
@@ -152,4 +155,318 @@ func nsIntegerValue(s string) int {
 		return -n
 	}
 	return n
+}
+
+// ---- responses: one delegate, routed to its owner ----
+//
+// Clack has one UNUserNotificationCenter delegate, so each response arrives
+// once. It is routed, not broadcast:
+//
+//   - a notification shown through a subscription's Show belongs to that
+//     subscription; its response goes to that subscription alone, and only
+//     while it stays subscribed;
+//   - any other notification (ShowUserNotification, the foreground path) goes
+//     to the handler SetUserNotificationHandler set, as before.
+//
+// A broadcast would hand every account's handler every other account's
+// notification IDs, and one click would act twice. A response is dropped
+// (not passed on) when its ID was owned by a subscription that has since
+// unsubscribed, answered or been evicted, so a late click never reaches the
+// foreground handler under another owner's ID. That holds for the last
+// maxUserNotifyRetired such IDs; an older one is unknown here and reaches the
+// foreground handler, the limit bounded memory costs.
+//
+// Memory is bounded: maxUserNotifySubs subscriptions, maxUserNotifyPending
+// owned notifications awaiting a response (the oldest is evicted past that),
+// and maxUserNotifyRetired remembered IDs. Show refuses an ID another
+// subscription still has pending.
+
+const (
+	maxUserNotifySubs    = 64
+	maxUserNotifyPending = 1024
+	maxUserNotifyRetired = 1024
+)
+
+var (
+	errUserNotifySubsFull   = errors.New("too many user notification subscriptions")
+	errUserNotifyNilHandler = errors.New("user notification handler is nil")
+	errUserNotifyClosed     = errors.New("user notification subscription is closed")
+	errUserNotifyIDInUse    = errors.New("user notification ID belongs to another subscription")
+)
+
+// userNotifyRoutes is the process's router; the public functions use it.
+var userNotifyRoutes = newUserNotifyRouter(platformShowUserNotification)
+
+// UserNotificationSubscription is one handler registered with
+// SubscribeUserNotifications. Its responses are the notifications it shows.
+type UserNotificationSubscription struct {
+	r *userNotifyRouter
+	s *userNotifySub
+}
+
+type userNotifySub struct {
+	on     func(UserNotificationEvent) // nil once closed
+	closed bool
+}
+
+type userNotifyRouter struct {
+	show func(UserNotification, func(error)) // the OS; a fake in tests
+
+	mu           sync.Mutex
+	legacy       func(UserNotificationEvent)
+	subs         map[*userNotifySub]struct{}
+	owner        map[string]*userNotifySub // pending ID -> its subscription
+	pending      []string                  // the pending IDs, oldest first
+	retired      map[string]struct{}       // answered, unsubscribed or evicted IDs
+	retiredOrder []string                  // oldest first
+}
+
+func newUserNotifyRouter(show func(UserNotification, func(error))) *userNotifyRouter {
+	return &userNotifyRouter{
+		show:    show,
+		subs:    map[*userNotifySub]struct{}{},
+		owner:   map[string]*userNotifySub{},
+		retired: map[string]struct{}{},
+	}
+}
+
+// SubscribeUserNotifications registers on for the responses to the
+// notifications its Show shows. Several subscriptions may be live at once;
+// each gets only its own. on runs on the center's queue and may call
+// Unsubscribe or Show.
+func SubscribeUserNotifications(on func(UserNotificationEvent)) (*UserNotificationSubscription, error) {
+	u, err := userNotifyRoutes.subscribe(on)
+	if err == nil && UserNotificationsAvailable() {
+		platformSetUserNotifyDelegate()
+	}
+	return u, err
+}
+
+// Show is ShowUserNotification for this subscription. An empty ID gets a new
+// UUID; the ID is reserved for this subscription until the center fails the
+// request or the response arrives. done gets the center's answer (nil: added).
+func (u *UserNotificationSubscription) Show(n UserNotification, done func(error)) {
+	if u == nil || u.r == nil {
+		finishUserNotify(done, errUserNotifyClosed)
+		return
+	}
+	if n.ID == "" {
+		id, err := newUserNotifyID()
+		if err != nil {
+			finishUserNotify(done, err)
+			return
+		}
+		n.ID = id
+	}
+	r := u.r
+	fresh, err := r.reserve(n.ID, u.s)
+	if err != nil {
+		finishUserNotify(done, err)
+		return
+	}
+	r.show(n, func(err error) {
+		if err != nil {
+			r.release(n.ID, u.s, fresh)
+		}
+		finishUserNotify(done, err)
+	})
+}
+
+// Unsubscribe stops this subscription's responses. Nothing starts for it
+// after Unsubscribe returns (a call already running may finish). Its pending
+// notifications are retired, so their responses are dropped. Idempotent.
+func (u *UserNotificationSubscription) Unsubscribe() {
+	if u == nil || u.r == nil {
+		return
+	}
+	r := u.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if u.s.closed {
+		return
+	}
+	u.s.closed = true
+	u.s.on = nil
+	delete(r.subs, u.s)
+	for _, id := range append([]string(nil), r.pending...) {
+		if r.owner[id] == u.s {
+			r.removePending(id)
+			r.retire(id)
+		}
+	}
+}
+
+// SetUserNotificationHandler makes on the receiver of the responses to
+// notifications that no subscription owns (the foreground path), and sets
+// the center's delegate, which also shows banners while Clack is frontmost.
+// on runs on the center's queue; nil clears it.
+func SetUserNotificationHandler(on func(UserNotificationEvent)) {
+	if !UserNotificationsAvailable() {
+		return
+	}
+	userNotifyRoutes.setLegacy(on)
+	platformSetUserNotifyDelegate()
+}
+
+// ShowUserNotification adds n for Notification Center to show now. done
+// gets the center's answer (nil: added) on its queue. Its ID may not be one
+// a subscription has pending.
+func ShowUserNotification(n UserNotification, done func(error)) {
+	userNotifyRoutes.showPlain(n, done)
+}
+
+// deliverUserNotificationEvent routes one response from the center.
+func deliverUserNotificationEvent(ev UserNotificationEvent) {
+	userNotifyRoutes.deliver(ev)
+}
+
+func (r *userNotifyRouter) subscribe(on func(UserNotificationEvent)) (*UserNotificationSubscription, error) {
+	if on == nil {
+		return nil, errUserNotifyNilHandler
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.subs) >= maxUserNotifySubs {
+		return nil, errUserNotifySubsFull
+	}
+	s := &userNotifySub{on: on}
+	r.subs[s] = struct{}{}
+	return &UserNotificationSubscription{r: r, s: s}, nil
+}
+
+func (r *userNotifyRouter) setLegacy(on func(UserNotificationEvent)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.legacy = on
+}
+
+// reserve makes id pending for s. fresh is false when s already owned it (an
+// update of its own notification).
+func (r *userNotifyRouter) reserve(id string, s *userNotifySub) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.closed {
+		return false, errUserNotifyClosed
+	}
+	if o, ok := r.owner[id]; ok {
+		if o == s {
+			return false, nil
+		}
+		return false, errUserNotifyIDInUse
+	}
+	r.unretire(id)
+	if len(r.pending) >= maxUserNotifyPending {
+		old := r.pending[0]
+		r.removePending(old)
+		r.retire(old)
+	}
+	r.owner[id] = s
+	r.pending = append(r.pending, id)
+	return true, nil
+}
+
+// release undoes a reservation the center failed to add.
+func (r *userNotifyRouter) release(id string, s *userNotifySub, fresh bool) {
+	if !fresh {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.owner[id] == s {
+		r.removePending(id)
+	}
+}
+
+// showPlain is ShowUserNotification: it may not reuse a pending
+// subscription ID, and an ID that was retired is no longer dropped.
+func (r *userNotifyRouter) showPlain(n UserNotification, done func(error)) {
+	if n.ID != "" {
+		r.mu.Lock()
+		if _, ok := r.owner[n.ID]; ok {
+			r.mu.Unlock()
+			finishUserNotify(done, errUserNotifyIDInUse)
+			return
+		}
+		r.unretire(n.ID)
+		r.mu.Unlock()
+	}
+	r.show(n, done)
+}
+
+func (r *userNotifyRouter) deliver(ev UserNotificationEvent) {
+	r.mu.Lock()
+	if s, ok := r.owner[ev.ID]; ok {
+		r.removePending(ev.ID)
+		r.retire(ev.ID)
+		on := s.on
+		r.mu.Unlock()
+		if on != nil {
+			on(ev)
+		}
+		return
+	}
+	if _, ok := r.retired[ev.ID]; ok {
+		r.mu.Unlock()
+		return
+	}
+	legacy := r.legacy
+	r.mu.Unlock()
+	if legacy != nil {
+		legacy(ev)
+	}
+}
+
+// The helpers below need r.mu held.
+
+func (r *userNotifyRouter) removePending(id string) {
+	delete(r.owner, id)
+	r.pending = removeString(r.pending, id)
+}
+
+func (r *userNotifyRouter) retire(id string) {
+	if _, ok := r.retired[id]; ok {
+		return
+	}
+	if len(r.retiredOrder) >= maxUserNotifyRetired {
+		old := r.retiredOrder[0]
+		r.retiredOrder = r.retiredOrder[1:]
+		delete(r.retired, old)
+	}
+	r.retired[id] = struct{}{}
+	r.retiredOrder = append(r.retiredOrder, id)
+}
+
+func (r *userNotifyRouter) unretire(id string) {
+	if _, ok := r.retired[id]; !ok {
+		return
+	}
+	delete(r.retired, id)
+	r.retiredOrder = removeString(r.retiredOrder, id)
+}
+
+func removeString(s []string, v string) []string {
+	for i, x := range s {
+		if x == v {
+			return append(s[:i], s[i+1:]...)
+		}
+	}
+	return s
+}
+
+func finishUserNotify(done func(error), err error) {
+	if done != nil {
+		done(err)
+	}
+}
+
+// newUserNotifyID is a random (version 4) UUID, the form the center's own
+// identifiers take.
+func newUserNotifyID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }

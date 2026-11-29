@@ -133,11 +133,9 @@ func (a *App) SavedState(ch, ts string) bool {
 // ServeOffline marks the app ready without Boot: Ready, DataReady,
 // Snapshot and the rest answer from what the store already holds. For
 // packages built on core that run without a network (internal/taut's
-// plugin tests, demos). Call it at most once, instead of Boot.
-func (a *App) ServeOffline() {
-	a.markDataReady()
-	close(a.ready)
-}
+// plugin tests, demos). Instead of Boot: a call after Boot or an earlier
+// ServeOffline does nothing (boot_once.go).
+func (a *App) ServeOffline() { a.serveOffline() }
 
 // ServeLookups runs, for an app ServeOffline serves, the background
 // lookups Boot starts for what rendering couldn't name (resolveLoop:

@@ -153,7 +153,7 @@ func (b *backend) desktopNotificationAfter(a *App, ev core.Event, resolved bool)
 	}
 	// in order with the conversation's notifications still waiting for
 	// their lookups (noteOrder)
-	if !resolved && b.notes.later(a, e.Channel, func() { b.desktopNotificationAfter(a, ev, true) }) {
+	if !resolved && b.notes.later(b.notePost(a), e.Channel, func() { b.desktopNotificationAfter(a, ev, true) }) {
 		return
 	}
 	if c == nil {

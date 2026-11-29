@@ -374,8 +374,64 @@ func (a *App) switchAccount(c slack.Creds) {
 	}
 	// Another workspace starts on its own route; the same one keeps where
 	// it was (a reconnect, not a switch).
-	a.endSession(a.openWorkspaceIs(c))
+	keepRoute := a.openWorkspaceIs(c)
+	if !keepRoute {
+		handled, err := a.handOff(workspaces.Key(c))
+		if err != nil {
+			a.refuseSwitch(err)
+			return
+		}
+		if handled {
+			return // the caller took the open core and showed the target
+		}
+	}
+	a.endSession(keepRoute)
 	a.opts.SwitchAccount(c)
+}
+
+// handOff runs the switch hook (SetSwitchHandoff) before the open session is
+// torn down. handled means the caller took the open core and the window
+// showed the target through the hook's Attach: nothing else may run. An error
+// refuses the switch with the open session untouched. Caller is on the UI
+// goroutine, and the target isn't the open workspace.
+func (a *App) handOff(target string) (handled bool, err error) {
+	f := a.bgs.handoff
+	if f == nil {
+		return false, nil
+	}
+	live := a.Core()
+	if a.data != nil && a.data.starting() {
+		return false, errSwitchBooting
+	}
+	out, err := f(target, live)
+	if err != nil {
+		return false, err
+	}
+	if !out.Taken {
+		return false, nil
+	}
+	if a.data != nil {
+		a.releaseForeground(WorkspaceKey(a.data.core)) // the core lives on in the caller's hands
+	}
+	if out.Attach != nil {
+		out.Attach()
+	}
+	return true, nil
+}
+
+// refuseSwitch says a switch didn't happen and the open session, if any, is
+// still open. On the sign-in card the card shows the error (SwitchWorkspaceFailed);
+// with a session open, the card that was opening goes and the error is a toast.
+func (a *App) refuseSwitch(err error) {
+	if a.data == nil {
+		a.SwitchWorkspaceFailed(err.Error())
+		return
+	}
+	if l := a.login; l != nil && l.switching {
+		a.login = nil
+	}
+	a.Toast(err.Error())
+	a.Invalidate()
 }
 
 // openWorkspaceIs reports whether c is the workspace the open session is on
@@ -412,7 +468,8 @@ func (a *App) SignedOut() bool {
 
 // showLogin returns to the sign-in screen without deleting credentials.
 func (a *App) showLogin() {
-	a.endSession(false) // whichever account signs in next is a new one
+	a.failWaitingDetach() // a detach queued for the session that's ending
+	a.endSession(false)   // whichever account signs in next is a new one
 	a.login = newLoginScreen()
 	a.Invalidate()
 }
@@ -431,6 +488,14 @@ func (a *App) endSession(keepRoute bool) {
 		_ = a.data.stop()
 		a.data = nil
 	}
+	a.resetSessionViews(keepRoute)
+}
+
+// resetSessionViews drops the views and conversations of the session that just
+// ended (stopped, or detached: background_session.go). The route, recents and
+// secondary pane go too unless keepRoute.
+func (a *App) resetSessionViews(keepRoute bool) {
+	a.failWaitingDetach() // a detach queued for the session that just ended
 	a.views = map[Route]View{}
 	a.viewOrder = nil
 	a.convos, a.convoOrder = nil, nil

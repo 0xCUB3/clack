@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"runtime/cgo"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -36,17 +35,11 @@ func UserNotificationsAvailable() bool {
 var (
 	unAvailOnce sync.Once
 	unAvail     bool
-	unHandler   atomic.Pointer[func(UserNotificationEvent)]
 )
 
-// SetUserNotificationHandler makes on the receiver of every response
-// (NotificationCenterDelegate) and sets the center's delegate, which also
-// shows banners while Clack is frontmost. on runs on the center's queue.
-func SetUserNotificationHandler(on func(UserNotificationEvent)) {
-	if !UserNotificationsAvailable() {
-		return
-	}
-	unHandler.Store(&on)
+// platformSetUserNotifyDelegate sets the center's delegate, which delivers
+// every response to the router in usernotify.go.
+func platformSetUserNotifyDelegate() {
 	C.clack_un_set_delegate()
 }
 
@@ -75,9 +68,10 @@ func UserNotificationAuthorization(done func(UserNotificationAuth, error)) {
 	C.clack_un_status(C.uintptr_t(cgo.NewHandle(done)))
 }
 
-// ShowUserNotification adds n for Notification Center to show now. done
-// gets the center's answer (nil: added) on its queue.
-func ShowUserNotification(n UserNotification, done func(error)) {
+// platformShowUserNotification is the OS side of ShowUserNotification: it adds
+// n for Notification Center to show now. done gets the center's answer (nil:
+// added) on its queue.
+func platformShowUserNotification(n UserNotification, done func(error)) {
 	if !UserNotificationsAvailable() {
 		if done != nil {
 			done(errNoUserNotifications)
@@ -142,7 +136,5 @@ func clackUNResponse(id, category, action, text *C.char, textInput C.int) {
 	if !ok {
 		return
 	}
-	if on := unHandler.Load(); on != nil && *on != nil {
-		(*on)(ev)
-	}
+	deliverUserNotificationEvent(ev)
 }

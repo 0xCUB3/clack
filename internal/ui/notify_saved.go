@@ -146,7 +146,7 @@ func (a *App) savedNote(it *core.SavedItem) *desktopNote {
 	if it.ItemType == "message" {
 		ch = it.Channel
 	}
-	n := &desktopNote{Team: team, Workspace: ws, Channel: ch, Msg: key, Silent: true, pushChecked: true, textChecked: true}
+	n := &desktopNote{Team: team, Workspace: ws, Account: a.noteAccount(), Channel: ch, Msg: key, Silent: true, pushChecked: true, textChecked: true}
 	if it.Msg != nil {
 		n.ThreadTS = it.Msg.ThreadTS
 	}

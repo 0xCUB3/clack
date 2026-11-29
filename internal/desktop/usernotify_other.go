@@ -6,7 +6,15 @@ package desktop
 // reaching it takes cgo.
 func UserNotificationsAvailable() bool { return false }
 
-func SetUserNotificationHandler(func(UserNotificationEvent)) {}
+// platformSetUserNotifyDelegate: no center to set a delegate on.
+func platformSetUserNotifyDelegate() {}
+
+// platformShowUserNotification: no center to add to.
+func platformShowUserNotification(_ UserNotification, done func(error)) {
+	if done != nil {
+		done(errNoUserNotifications)
+	}
+}
 
 func RequestUserNotificationAuthorization(done func(granted bool, err error)) {
 	if done != nil {
@@ -17,11 +25,5 @@ func RequestUserNotificationAuthorization(done func(granted bool, err error)) {
 func UserNotificationAuthorization(done func(UserNotificationAuth, error)) {
 	if done != nil {
 		done(AuthNotDetermined, errNoUserNotifications)
-	}
-}
-
-func ShowUserNotification(_ UserNotification, done func(error)) {
-	if done != nil {
-		done(errNoUserNotifications)
 	}
 }

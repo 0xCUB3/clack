@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"sort"
@@ -56,6 +57,9 @@ type desktopSession struct {
 	due     time.Time
 	persist func(Creds) error
 	base    Creds // the rest of the credentials (Cookie and Cookies are filled in from the jar)
+
+	inflight int           // slack.com round trips whose Set-Cookie isn't taken in yet
+	idle     chan struct{} // closed when inflight reaches zero, while drain waits
 
 	flushMu sync.Mutex // one write at a time, newest last
 }
@@ -175,6 +179,44 @@ func (s *desktopSession) absorb(cs []*http.Cookie, now time.Time) {
 	}
 }
 
+// begin and end bracket a slack.com round trip: end runs once its answer's
+// Set-Cookie is taken in. drain waits for the brackets still open.
+func (s *desktopSession) begin() {
+	s.mu.Lock()
+	s.inflight++
+	s.mu.Unlock()
+}
+
+func (s *desktopSession) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inflight--
+	if s.inflight == 0 && s.idle != nil {
+		close(s.idle)
+		s.idle = nil
+	}
+}
+
+// drain waits until no round trip is in flight, or until ctx is done.
+func (s *desktopSession) drain(ctx context.Context) error {
+	s.mu.Lock()
+	if s.inflight == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.idle == nil {
+		s.idle = make(chan struct{})
+	}
+	idle := s.idle
+	s.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *desktopSession) changedLocked(urgent bool) {
 	s.gen++
 	if s.persist == nil {
@@ -232,6 +274,10 @@ type desktopTransport struct {
 
 func (t *desktopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ok := t.c.credsOK(req.URL)
+	if ok {
+		t.c.sess.begin()
+		defer t.c.sess.end()
+	}
 	if ok && t.c.dpop != nil {
 		r, err := t.c.dpop.sign(req)
 		if err != nil {
@@ -275,6 +321,32 @@ func (c *Client) FlushSession() {
 	if c.sess != nil {
 		c.sess.flush()
 	}
+}
+
+// DrainSession waits, until ctx is done, for the slack.com requests already
+// in flight to take in their Set-Cookie, so a following FlushSession saves
+// them. It doesn't flush or detach. Requests started after it begins aren't
+// waited for, and a redirect hop between two round trips isn't covered.
+// No-op for pasted sessions. Pass a context with a deadline.
+func (c *Client) DrainSession(ctx context.Context) error {
+	if c.sess == nil {
+		return nil
+	}
+	return c.sess.drain(ctx)
+}
+
+// CloseSession is DrainSession, then FlushSession, then PersistSession(nil):
+// the last save before a desktop session stops saving for good (sign-out,
+// account switch, exit). Nothing is written after it returns. If ctx ends
+// before the drain, it still saves and detaches, and an answer that comes
+// later is kept in memory only. No-op for pasted sessions.
+func (c *Client) CloseSession(ctx context.Context) error {
+	err := c.DrainSession(ctx)
+	if c.sess != nil {
+		c.FlushSession()
+		c.PersistSession(nil)
+	}
+	return err
 }
 
 // SessionCreds returns the credentials with the session's current cookies

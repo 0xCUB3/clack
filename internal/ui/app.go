@@ -178,6 +178,7 @@ type App struct {
 	images *imgcache.Cache
 	vids   *videoplayer.Controller // the inline video players, once a list asked (video.go)
 	data   *backend                // nil until signed in
+	bgs bgSessions // background workspaces and their opt-in callbacks (background_session.go)
 
 	caption captionState // Windows: the window's HWND and DWM attributes (caption_windows.go)
 	wco     wcoBar       // Windows: the caption buttons over the top nav (titlebar.go)

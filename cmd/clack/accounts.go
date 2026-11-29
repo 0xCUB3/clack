@@ -7,6 +7,7 @@ package main
 // Nothing here touches the UI; main.go's closures attach what it returns.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +16,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/some-du6e/clack/internal/core"
 	"github.com/some-du6e/clack/internal/slack"
@@ -84,7 +87,8 @@ type accountHub struct {
 	mu      sync.Mutex // guards the fields below and every save of the live account
 	live    *slack.Client
 	acct    workspaceRef
-	gen     uint64 // bumps whenever the live account changes or ends
+	gen     uint64       // bumps whenever the live account changes or ends
+	pool    *accountPool // nil until newAccountPool; guarded by mu
 
 	// step, set by tests, runs between the steps of a sign-out. An error
 	// there stops it where a crash would.
@@ -250,6 +254,9 @@ func (h *accountHub) commit(s session, fresh bool) (uint64, error) {
 	if settled != "" && settled == workspaces.Key(nc) && !fresh {
 		return 0, errSignedOut
 	}
+	if err := h.refusePooled(workspaces.Key(nc), fresh); err != nil {
+		return 0, err
+	}
 	h.mu.Lock()
 	old, oldAcct := h.live, h.acct
 	h.mu.Unlock()
@@ -272,6 +279,9 @@ func (h *accountHub) commit(s session, fresh bool) (uint64, error) {
 		h.mu.Unlock()
 		return 0, err
 	}
+	// A pooled client of this account is superseded by s. It is retired only
+	// now, after creds.json and the saved set took s, so a failure above keeps it.
+	h.retireLocked(ref.key)
 	h.live, h.acct = s.c, ref
 	h.gen++
 	gen := h.gen
@@ -453,6 +463,7 @@ func (h *accountHub) freezeLocked() {
 // and the saved entry and the account's DPoP key go only if still present.
 // The record goes last. A failure names its step and keeps the record.
 func (h *accountHub) finishLocked(rec signOutRecord) error {
+	h.dropPooled(rec.Key) // a background client of this account stops first
 	if cur, err := slack.ReadCreds(h.credsPath); err != nil || workspaces.Key(cur) == rec.Key {
 		if err := removeFile(h.credsPath); err != nil {
 			return partialSignOut("removing creds.json", err)
@@ -461,6 +472,12 @@ func (h *accountHub) finishLocked(rec signOutRecord) error {
 	if err := h.checkpoint("creds"); err != nil {
 		return partialSignOut("after creds.json", err)
 	}
+	return h.finishSavedLocked(rec)
+}
+
+// finishSavedLocked is the part of finishLocked after creds.json: the saved
+// entry, the account's DPoP key, then the record.
+func (h *accountHub) finishSavedLocked(rec signOutRecord) error {
 	if err := h.forget(rec.Key); err != nil {
 		return partialSignOut("removing the saved account", err)
 	}
@@ -548,6 +565,13 @@ func (h *accountHub) referenced(ref string) bool {
 	if h.ws != nil {
 		for _, a := range h.ws.List() {
 			if a.Creds.DPoP == ref {
+				return true
+			}
+		}
+	}
+	if h.pool != nil {
+		for _, e := range h.pool.entries {
+			if e.s.c.SessionCreds().DPoP == ref {
 				return true
 			}
 		}
@@ -650,4 +674,482 @@ func (h *accountHub) preflight() error {
 		return errSavedUnavailable
 	}
 	return nil
+}
+
+// errPooled refuses a plain (non-fresh) sign-in or switch to an account that
+// is already connected in the background: Promote it instead.
+var errPooled = errors.New("that workspace is already connected in the background: switch to it instead of signing in again")
+
+var (
+	errPoolClosed      = errors.New("the background sessions were shut down")
+	errNotPooled       = errors.New("that workspace isn't connected in the background")
+	errAlreadyAccount  = errors.New("that workspace is already connected")
+	errNotLiveSession  = errors.New("the session passed as the live one isn't the live account")
+	errNotSavedAccount = errors.New("that workspace isn't saved on this computer")
+	errActiveAccount   = errors.New("that workspace is the active one")
+)
+
+// poolDrainTimeout bounds how long Teardown waits for answers in flight.
+const poolDrainTimeout = 5 * time.Second
+
+// pooledSession is a background account: a client kept signed in while
+// another account is the active one. Its rotations update its own saved
+// entry and nothing else (persistFn).
+//
+// Ownership: the pool owns s.c and s.svc from Park until the entry is
+// removed. The core is handed out exactly once (claimLocked) to whichever
+// caller closes it: Teardown, or removeLocked's async stop.
+type pooledSession struct {
+	key, name string
+	s         session
+	saveErr   error // the last background save's failure; a good save clears it (guarded by h.mu)
+	svcTaken  bool  // the core was handed out (guarded by h.mu)
+}
+
+// accountPool keeps other accounts signed in in the background, one client
+// per workspaces key. A key is live or pooled, never both: Park and Promote
+// move a client, they never copy it. Lifecycle steps run under adoptMu, the
+// same lock as the hub's; entries are guarded by h.mu. Nothing here touches
+// the UI. A pool is nil (and the hub unchanged) until newAccountPool.
+type accountPool struct {
+	h            *accountHub
+	entries      map[string]*pooledSession // guarded by h.mu
+	closed       bool                      // guarded by h.mu; Teardown sets it
+	drainTimeout time.Duration             // Teardown's bound on answers in flight
+	bg           sync.WaitGroup            // cores being released off the lock
+}
+
+// newAccountPool attaches a pool to h. Call it once, before any account is
+// signed in or connected.
+func newAccountPool(h *accountHub) *accountPool {
+	p := &accountPool{h: h, entries: map[string]*pooledSession{}, drainTimeout: poolDrainTimeout}
+	h.mu.Lock()
+	h.pool = p
+	h.mu.Unlock()
+	return p
+}
+
+// persistFn is the persist callback of a pooled client. A rotation updates
+// its own saved entry and nothing else: creds.json never changes. It is
+// dropped (saves nothing) when the entry has left the pool, the rotation
+// names another identity, the account is now live (hub.persist owns that),
+// or a sign-out is pending for it. It never adds an account the saved set
+// no longer holds, so a late rotation can't resurrect a removed workspace.
+// Called without h.mu; takes it.
+func (p *accountPool) persistFn(e *pooledSession) func(slack.Creds) error {
+	return func(nc slack.Creds) error {
+		h := p.h
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if p.entries[e.key] != e || workspaces.Key(nc) != e.key || h.acct.key == e.key {
+			return nil
+		}
+		rec, err := readSignOut(h.pendingPath)
+		if err != nil {
+			e.saveErr = err
+			return err
+		}
+		if rec.Key == e.key || !h.has(e.key) {
+			return nil
+		}
+		if err := h.ws.Upsert(nc, e.name); err != nil {
+			e.saveErr = err
+			return err
+		}
+		e.saveErr = nil
+		return nil
+	}
+}
+
+// claimLocked hands e's core to the caller, once. Nil when it was already
+// handed out or there is none. Caller holds h.mu.
+func claimLocked(e *pooledSession) *core.App {
+	if e.svcTaken || e.s.svc == nil {
+		return nil
+	}
+	e.svcTaken = true
+	return e.s.svc
+}
+
+// removeLocked cuts e: its persister saves nothing from now on, and it leaves
+// the pool. If its core is unclaimed, the pool takes it and releases it off
+// the lock, with no cache save (releaseCore): the account's cache directory
+// may be the one a new session for it is about to load. Caller holds h.mu.
+func (p *accountPool) removeLocked(e *pooledSession) {
+	if p.entries[e.key] == e {
+		delete(p.entries, e.key)
+	}
+	e.s.c.PersistSession(nil)
+	if svc := claimLocked(e); svc != nil {
+		p.bg.Add(1)
+		go func() {
+			defer p.bg.Done()
+			releaseCore(svc)
+		}()
+	}
+}
+
+// releaseCore stops a core that is not being Closed: its background work ends
+// (Shutdown), and Release drops its process-wide state and ends its
+// subscribers. Nothing is saved.
+func releaseCore(svc *core.App) {
+	svc.StopTraffic()
+	svc.Shutdown()
+	svc.Release()
+}
+
+// coreBooted reports whether svc's Boot finished. Only a booted core's caches
+// are worth saving on Close.
+func coreBooted(svc *core.App) bool {
+	select {
+	case <-svc.Ready():
+		return true
+	default:
+		return false
+	}
+}
+
+// Has reports whether key is connected in the background.
+func (p *accountPool) Has(key string) bool {
+	p.h.mu.Lock()
+	defer p.h.mu.Unlock()
+	return p.entries[key] != nil
+}
+
+// Keys lists the background accounts' keys, sorted.
+func (p *accountPool) Keys() []string {
+	p.h.mu.Lock()
+	defer p.h.mu.Unlock()
+	out := make([]string, 0, len(p.entries))
+	for k := range p.entries {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Park keeps s's account connected in the background. s's client becomes a
+// pooled entry (no second client is made), and its saved entry is written
+// from s. fresh is true for a sign-in the user just made; false for an
+// account resumed from the saved set, which is refused if it isn't saved.
+// A non-fresh Park is refused while a sign-out for the account is pending.
+//
+// Ownership: Park takes s. On any error s is discarded: its core is released
+// and its DPoP key dropped if unused, as signIn does for a failed sign-in.
+//
+// Precondition: s must not have made network requests yet. A rotation that
+// happens before Park installs the background persister goes through
+// hub.persist, which drops it (the account isn't live).
+func (p *accountPool) Park(s session, fresh bool) error {
+	if err := p.park(s, fresh); err != nil {
+		if s.svc != nil {
+			releaseCore(s.svc)
+		}
+		if s.c != nil {
+			p.h.dropKey(s.c.SessionCreds().DPoP)
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *accountPool) park(s session, fresh bool) error {
+	if s.c == nil {
+		return errors.New("no client to keep in the background")
+	}
+	h := p.h
+	creds := s.c.SessionCreds()
+	if err := slack.CheckCredsHosts(creds); err != nil {
+		return err
+	}
+	key, name := workspaces.Key(creds), workspaceName(creds)
+	h.adoptMu.Lock()
+	defer h.adoptMu.Unlock()
+	settled, err := h.settleLocked()
+	if err != nil {
+		return settleFailed(err)
+	}
+	if settled == key && !fresh {
+		return errSignedOut
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case p.closed:
+		return errPoolClosed
+	case h.acct.key == key, p.entries[key] != nil:
+		return errAlreadyAccount
+	case h.ws == nil:
+		return errSavedUnavailable
+	case !fresh && !h.has(key):
+		return errNotSavedAccount
+	}
+	if err := h.ws.Upsert(creds, name); err != nil {
+		return fmt.Errorf("saving %s in the background: %w", name, err)
+	}
+	e := &pooledSession{key: key, name: name, s: s}
+	p.entries[key] = e
+	s.c.PersistSession(p.persistFn(e))
+	return nil
+}
+
+// Promote makes the pooled account key the active one, and parks cur, the
+// session that is live now, in the pool in its place. cur must be the live
+// session (or the zero session when nothing is live). The pooled client
+// moves to live and cur's client moves to the pool: no client is copied.
+//
+// Order, under adoptMu: any unfinished sign-out settles; both clients flush
+// their last rotations (outside h.mu, since their persist takes it); then
+// under h.mu the live account's saved entry is written, creds.json is
+// written for the promoted account (writeActive restores it on failure, so
+// a failed promotion changes nothing), and the swap happens in one critical
+// section. The old client's persist is switched before the live pointer
+// moves, so no rotation can fall between the two. Returns the promoted
+// session and its generation; the caller attaches the session.
+func (p *accountPool) Promote(key string, cur session) (session, uint64, error) {
+	h := p.h
+	h.adoptMu.Lock()
+	defer h.adoptMu.Unlock()
+	settled, err := h.settleLocked()
+	if err != nil {
+		return session{}, 0, settleFailed(err)
+	}
+	if settled == key {
+		return session{}, 0, errSignedOut
+	}
+	h.mu.Lock()
+	e := p.entries[key]
+	live, acct, closed := h.live, h.acct, p.closed
+	h.mu.Unlock()
+	switch {
+	case closed:
+		return session{}, 0, errPoolClosed
+	case e == nil:
+		return session{}, 0, errNotPooled
+	case acct.key == key:
+		return session{}, 0, errActiveAccount
+	case cur.c != live:
+		return session{}, 0, errNotLiveSession
+	case live != nil && h.ws == nil:
+		return session{}, 0, errSavedUnavailable
+	}
+	if live != nil {
+		live.FlushSession() // its rotations reach hub.persist while it's live
+	}
+	e.s.c.FlushSession()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if live != nil {
+		if err := h.ws.Upsert(live.SessionCreds(), acct.name); err != nil {
+			return session{}, 0, fmt.Errorf("saving %s before switching: %w", acct.name, err)
+		}
+	}
+	if err := writeActive(h.credsPath, h.ws, e.s.c.SessionCreds(), e.name); err != nil {
+		return session{}, 0, err
+	}
+	delete(p.entries, key)
+	if live != nil {
+		oe := &pooledSession{key: acct.key, name: acct.name, s: cur}
+		p.entries[acct.key] = oe
+		live.PersistSession(p.persistFn(oe)) // before the live pointer moves
+	}
+	h.live, h.acct = e.s.c, workspaceRef{key: key, name: e.name}
+	h.gen++
+	e.s.c.PersistSession(h.persist(e.s.c))
+	return e.s, h.gen, nil
+}
+
+// Forget signs out a background account. The record names the account
+// first. Then its persister is cut, and its core is released off the lock,
+// before anything is deleted. Then the saved entry and its DPoP key go, and
+// the record last. A failure after the record leaves it, so the account
+// stays hidden until a retry or the next settle finishes it.
+func (p *accountPool) Forget(key string) error {
+	h := p.h
+	h.adoptMu.Lock()
+	defer h.adoptMu.Unlock()
+	if _, err := h.settleLocked(); err != nil {
+		return settleFailed(err)
+	}
+	h.mu.Lock()
+	e := p.entries[key]
+	active, closed := h.acct.key, p.closed
+	h.mu.Unlock()
+	switch {
+	case closed:
+		return errPoolClosed
+	case key == active:
+		return errActiveAccount
+	case e == nil:
+		return errNotPooled
+	}
+	rec := signOutRecord{Key: key, DPoP: e.s.c.SessionCreds().DPoP}
+	if err := writeSignOut(h.pendingPath, rec); err != nil {
+		return fmt.Errorf("couldn't start signing out, and nothing was removed: %w", err)
+	}
+	h.mu.Lock()
+	p.removeLocked(e)
+	h.mu.Unlock()
+	if err := h.checkpoint("marker"); err != nil {
+		return partialSignOut("starting", err)
+	}
+	return h.finishSavedLocked(rec)
+}
+
+// FlushAll saves every background client's pending rotations now. Errors are
+// returned joined. A save that failed and hasn't been retried since is still
+// reported, so a flush can't hide it.
+func (p *accountPool) FlushAll() error {
+	p.h.adoptMu.Lock()
+	defer p.h.adoptMu.Unlock()
+	return p.flushLocked()
+}
+
+// flushLocked flushes each entry's client, then reports each entry whose
+// latest save failed. Caller holds adoptMu, not h.mu: FlushSession calls the
+// persist callback, which takes h.mu.
+func (p *accountPool) flushLocked() error {
+	h := p.h
+	h.mu.Lock()
+	list := make([]*pooledSession, 0, len(p.entries))
+	for _, e := range p.entries {
+		list = append(list, e)
+	}
+	h.mu.Unlock()
+	var errs []error
+	for _, e := range list {
+		e.s.c.FlushSession()
+		h.mu.Lock()
+		if e.saveErr != nil {
+			errs = append(errs, fmt.Errorf("saving %s: %w", e.name, e.saveErr))
+		}
+		h.mu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
+// Teardown ends the background sessions for good.
+//
+// Phase 1 (adoptMu, h.mu): refuse new work and claim each core the pool still
+// owns. Persisters stay attached.
+// Phase 2 (no hub lock; entries in parallel, one shared drain deadline): per
+// entry, StopTraffic (no new sends); CloseSession(ctx) (waits for the answers
+// in flight, flushes, then cuts the persister); then release the core. A
+// booted core is Closed, which saves its caches as quit does. An unbooted one
+// is only released, so it can't write empty caches over the account's real
+// ones.
+// Phase 3 (adoptMu, h.mu): drop the entries. Phase 4: wait for cores released
+// off the lock.
+//
+// The drain is bounded. If it times out, or a save fails, the error says the
+// account's last cookies may not be saved. Nothing reports them as saved in
+// that case. Phase 2 runs without adoptMu, which is safe: a commit that
+// replaces a pooled account writes its new creds and retires the entry in one
+// critical section, so a late flush of the old client can't land after it.
+func (p *accountPool) Teardown() error {
+	h := p.h
+	type item struct {
+		e   *pooledSession
+		svc *core.App // non-nil: this Teardown closes it
+	}
+	h.adoptMu.Lock()
+	h.mu.Lock()
+	p.closed = true
+	items := make([]item, 0, len(p.entries))
+	for _, e := range p.entries {
+		items = append(items, item{e: e, svc: claimLocked(e)})
+	}
+	h.mu.Unlock()
+	h.adoptMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), p.drainTimeout)
+	defer cancel()
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for i, it := range items {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.closeEntry(ctx, it.e, it.svc)
+		}()
+	}
+	wg.Wait()
+
+	h.adoptMu.Lock()
+	h.mu.Lock()
+	for _, it := range items {
+		p.removeLocked(it.e) // cut already; claimed cores were closed above
+	}
+	h.mu.Unlock()
+	h.adoptMu.Unlock()
+	p.bg.Wait()
+	return errors.Join(errs...)
+}
+
+// closeEntry is one entry's part of Teardown, in order: stop traffic, drain
+// and save and cut, then release (Close for a booted core, else
+// releaseCore). svc is nil when another path owns the core.
+func (p *accountPool) closeEntry(ctx context.Context, e *pooledSession, svc *core.App) error {
+	h := p.h
+	if svc != nil {
+		svc.StopTraffic()
+	}
+	drainErr := e.s.c.CloseSession(ctx)
+	h.mu.Lock()
+	saveErr := e.saveErr
+	h.mu.Unlock()
+	var errs []error
+	if drainErr != nil {
+		errs = append(errs, fmt.Errorf("%s: the wait for its answers in flight ended early (%w), so its last cookies may not have been saved", e.name, drainErr))
+	}
+	if saveErr != nil {
+		errs = append(errs, fmt.Errorf("saving %s: %w", e.name, saveErr))
+	}
+	if svc != nil {
+		if coreBooted(svc) {
+			if err := svc.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("closing %s: %w", e.name, err))
+			}
+		} else {
+			releaseCore(svc)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// refusePooled runs before a commit for key, and changes nothing. A plain
+// (non-fresh) switch to a pooled account is refused with errPooled: Promote
+// it instead. A fresh sign-in is allowed, and retireLocked retires the
+// pooled client once the new one is written. Caller holds adoptMu.
+func (h *accountHub) refusePooled(key string, fresh bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pool == nil || fresh {
+		return nil
+	}
+	if h.pool.entries[key] != nil {
+		return errPooled
+	}
+	return nil
+}
+
+// retireLocked removes the pooled client of key, if any: its persister is cut
+// and its core released off the lock (removeLocked). Caller holds h.mu.
+func (h *accountHub) retireLocked(key string) {
+	if h.pool == nil {
+		return
+	}
+	if e := h.pool.entries[key]; e != nil {
+		h.pool.removeLocked(e)
+	}
+}
+
+// dropPooled stops the background client of key, if there is one, without
+// touching disk. Used when a sign-out for key is being finished. Caller holds
+// adoptMu.
+func (h *accountHub) dropPooled(key string) {
+	h.mu.Lock()
+	h.retireLocked(key)
+	h.mu.Unlock()
 }

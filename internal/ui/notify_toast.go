@@ -47,13 +47,17 @@ type desktopNote struct {
 	// plays their sounds). The macOS notification reads them.
 	HasReply, Silent bool
 	Team             string // teamId
-	Workspace        string // the team's name: the attribution line
-	Channel          string
-	Msg              string // msg: the message's ts, or a huddle notification's tag
-	ThreadTS         string
-	TraceID          string
-	When             time.Time    // the Notification's timestamp (displayTimestamp; zero: none)
-	Buttons          []noteButton // actionButtons
+	// Account is the account the toast was made for: workspaces.Key, its
+	// enterprise, team and user IDs (never a token or cookie). Activation
+	// goes only to the open account when it matches; "" matches none.
+	Account   string
+	Workspace string // the team's name: the attribution line
+	Channel   string
+	Msg       string // msg: the message's ts, or a huddle notification's tag
+	ThreadTS  string
+	TraceID   string
+	When      time.Time    // the Notification's timestamp (displayTimestamp; zero: none)
+	Buttons   []noteButton // actionButtons
 	// Activated runs when the toast or one of its buttons is clicked (any
 	// goroutine; nil: nothing happens).
 	Activated func(toastActivation)

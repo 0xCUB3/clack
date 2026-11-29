@@ -41,9 +41,17 @@ func (m *perApp) LoadOrStore(key, value any) (actual any, loaded bool) {
 // ends with it. Call it only once the App is done for good: an App that
 // runs on after it starts those maps' state over.
 func (a *App) Release() {
+	// One teardown: concurrent callers queue on releaseMu, and each one after
+	// the first returns once it has finished.
+	a.life.releaseMu.Lock()
+	defer a.life.releaseMu.Unlock()
+	if a.life.torn {
+		return
+	}
+	a.life.torn = true
 	// first: the maps' LoadOrStore keeps nothing of the App from here, and
 	// a subscriber from here gets a closed channel
-	a.released.Store(true)
+	a.releaseBoot() // the boot's state and ready, under the lock Boot takes
 	a.closeSubscribers()
 	a.stopCanvasSavers() // their retry and poll timers held the App
 	// a temporary mute's expiry: its timer kept the App until then (hours

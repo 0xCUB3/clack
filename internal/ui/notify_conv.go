@@ -473,6 +473,20 @@ func (b *backend) noteFresh(ev core.Event) core.Event {
 // order they came among those that wait for a common conversation, member
 // or message (noteOrder).
 func (b *backend) noteResolve(a *App, ch string, ids, people []string, msgs []core.MsgKey, then func()) {
+	b.noteResolveVia(b.notePost(a), ch, ids, people, msgs, then)
+}
+
+// notePost is the foreground's post for notification continuations: b.post,
+// so a continuation a stop overtook never runs against the new session.
+func (b *backend) notePost(a *App) func(func()) {
+	return func(f func()) { b.post(a, f) }
+}
+
+// noteResolveVia is noteResolve with its continuation posted through post
+// (the foreground's notePost, or a background session's queue). The lookups
+// run under the backend's context, so a stop cancels them, and under
+// noteResolveWait, so then runs even when a lookup never answers.
+func (b *backend) noteResolveVia(post func(func()), ch string, ids, people []string, msgs []core.MsgKey, then func()) {
 	parent := b.ctx
 	if parent == nil {
 		parent = context.Background()
@@ -510,7 +524,7 @@ func (b *backend) noteResolve(a *App, ch string, ids, people []string, msgs []co
 			}()
 		}
 		wg.Wait()
-		b.notes.done(a, w)
+		b.notes.done(post, w)
 	}()
 }
 
@@ -527,10 +541,9 @@ func (b *backend) noteResolve(a *App, ch string, ids, people []string, msgs []co
 type noteOrder struct {
 	mu    sync.Mutex
 	waits []*noteWait
-	// posted counts, by key, the notifications released to the UI
-	// goroutine that haven't run yet: one with nothing to look up waits
-	// for them too, or it would show ahead of an earlier one already
-	// queued
+	// posted counts, by key, the notifications released to the post that
+	// haven't run yet: one with nothing to look up waits for them too, or
+	// it would show ahead of an earlier one already queued
 	posted map[string]int
 }
 
@@ -555,21 +568,21 @@ func (o *noteOrder) add(keys []string, then func()) *noteWait {
 // notification no earlier one with a key in common holds back. It posts
 // them before it lets go of o.mu: two lookups that answer together each
 // release a run of notifications, and the later run, posted first, went
-// out ahead of the earlier one (Post only queues them).
-func (o *noteOrder) done(a *App, w *noteWait) {
+// out ahead of the earlier one (post only queues them).
+func (o *noteOrder) done(post func(func()), w *noteWait) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	w.done = true
-	o.releaseLocked(a)
+	o.releaseLocked(post)
 }
 
 // releaseLocked posts, in order, every done notification no earlier
 // waiting one with a key in common holds back (mu held).
-func (o *noteOrder) releaseLocked(a *App) {
+func (o *noteOrder) releaseLocked(post func(func())) {
 	var held []*noteWait // in order: what still waits, or is held back
 	for _, x := range o.waits {
 		if x.done && !sharesKey(x, held) {
-			o.postLocked(a, x)
+			o.postLocked(post, x)
 			continue
 		}
 		held = append(held, x)
@@ -577,9 +590,9 @@ func (o *noteOrder) releaseLocked(a *App) {
 	o.waits = held
 }
 
-// postLocked hands x's notification to the UI goroutine, its keys counted
-// in posted until it runs (mu held).
-func (o *noteOrder) postLocked(a *App, x *noteWait) {
+// postLocked hands x's notification to post, its keys counted in posted
+// until it runs (mu held).
+func (o *noteOrder) postLocked(post func(func()), x *noteWait) {
 	if o.posted == nil {
 		o.posted = map[string]int{}
 	}
@@ -587,7 +600,7 @@ func (o *noteOrder) postLocked(a *App, x *noteWait) {
 		o.posted[k]++
 	}
 	then := x.then
-	a.Post(func() {
+	post(func() {
 		o.mu.Lock()
 		for k := range x.keys {
 			if o.posted[k]--; o.posted[k] <= 0 {
@@ -599,13 +612,13 @@ func (o *noteOrder) postLocked(a *App, x *noteWait) {
 	})
 }
 
-// later queues then, a notification of ch with nothing to look up (UI
-// goroutine), behind the notifications of ch that wait for their lookups
-// or are released and queued, and reports true; with none it queues
-// nothing and reports false, and the caller shows it now. Shown at once
-// while one waited, a toast went out ahead of an earlier one of its
-// conversation still waiting for its sender.
-func (o *noteOrder) later(a *App, ch string, then func()) bool {
+// later queues then, a notification of ch with nothing to look up, behind
+// the notifications of ch that wait for their lookups or are released and
+// queued, and reports true; with none it queues nothing and reports false,
+// and the caller shows it now. Shown at once while one waited, a toast went
+// out ahead of an earlier one of its conversation still waiting for its
+// sender.
+func (o *noteOrder) later(post func(func()), ch string, then func()) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	busy := o.posted[ch] > 0
@@ -619,7 +632,7 @@ func (o *noteOrder) later(a *App, ch string, then func()) bool {
 		return false
 	}
 	o.waits = append(o.waits, &noteWait{keys: map[string]bool{ch: true}, done: true, then: then})
-	o.releaseLocked(a)
+	o.releaseLocked(post)
 	return true
 }
 
