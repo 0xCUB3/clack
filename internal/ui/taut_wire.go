@@ -27,6 +27,7 @@ import (
 	"github.com/some-du6e/clack/internal/ui/richview"
 	"github.com/some-du6e/clack/internal/ui/slackc"
 	"github.com/some-du6e/clack/internal/webaudio"
+	"github.com/some-du6e/clack/internal/workspaces"
 )
 
 // Taut returns the plugin system (nil until boot, or when it couldn't
@@ -371,17 +372,16 @@ func (a *App) switchAccount(c slack.Creds) {
 		a.showLogin()
 		return
 	}
-	a.closeInspectSession() // its records are the account's views
-	a.closeVideos()         // and its videos (video.go)
-	composer.CloseClips()   // a recording in progress goes, never into the next account
-	if a.data != nil {
-		_ = a.data.stop()
-		a.data = nil
-	}
-	a.views = map[Route]View{}
-	a.viewOrder = nil
-	a.convos, a.convoOrder = nil, nil
+	// Another workspace starts on its own route; the same one keeps where
+	// it was (a reconnect, not a switch).
+	a.endSession(a.openWorkspaceIs(c))
 	a.opts.SwitchAccount(c)
+}
+
+// openWorkspaceIs reports whether c is the workspace the open session is on
+// (workspaces.Key: team and user, and the Grid org).
+func (a *App) openWorkspaceIs(c slack.Creds) bool {
+	return a.data != nil && a.data.core != nil && workspaces.Key(a.data.core.C.Creds) == workspaces.Key(c)
 }
 
 // sessionEnded shows the sign-in screen after core reported auth_failed
@@ -412,9 +412,21 @@ func (a *App) SignedOut() bool {
 
 // showLogin returns to the sign-in screen without deleting credentials.
 func (a *App) showLogin() {
-	a.closeInspectSession() // inspect_wire.go
-	a.closeVideos()         // nothing plays on behind the sign-in screen (video.go)
-	composer.CloseClips()   // nor records: a clip recording goes, never into the next session
+	a.endSession(false) // whichever account signs in next is a new one
+	a.login = newLoginScreen()
+	a.Invalidate()
+}
+
+// endSession tears the open session down: its inspect records, videos and
+// clips, its backend and views. Unless keepRoute, the route (back and
+// forward) and the secondary pane go too: they name the old account's
+// channels and threads, which the next session's start would request from
+// its own workspace. The split view closes first, as it reads the route.
+func (a *App) endSession(keepRoute bool) {
+	a.closeInspectSession() // inspect_wire.go: its records are the account's views
+	a.closeVideos()         // and its videos (video.go)
+	composer.CloseClips()   // a recording in progress goes, never into the next account
+	a.CloseSplit()          // its conversations are the account's views
 	if a.data != nil {
 		_ = a.data.stop()
 		a.data = nil
@@ -422,8 +434,14 @@ func (a *App) showLogin() {
 	a.views = map[Route]View{}
 	a.viewOrder = nil
 	a.convos, a.convoOrder = nil, nil
-	a.login = newLoginScreen()
-	a.Invalidate()
+	if !keepRoute {
+		a.router.stack, a.router.pos = nil, 0 // Current() is "": the next session opens its default
+		// the recents name the old account's places, and the Clear history
+		// mark filters the old account's server visits. Not ClearRecents: its
+		// mark would hide the new account's own visits from before now.
+		a.router.recents, a.router.cleared = nil, time.Time{}
+		a.secondary = secondaryState{width: a.secondary.width}
+	}
 }
 
 // pickFiles backs plugins' <input type=file> with the Gio explorer (the
