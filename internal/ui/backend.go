@@ -174,6 +174,11 @@ func (a *App) Attach(c *core.App, cacheDir string) {
 		c.SetQuipEdit(*on)
 	}
 	a.data = newBackend(c, cacheDir)
+	if key := WorkspaceKey(c); key != "" {
+		a.bgs.unreadMu.Lock()
+		delete(a.bgs.unreads, key)
+		a.bgs.unreadMu.Unlock()
+	}
 	// a session is open: the sign-in card (with any switch or add in
 	// progress) is done. Done here, not on the card's own success, so a
 	// switch from the card or the menu ends it too.
@@ -221,9 +226,11 @@ func (b *backend) start(a *App) {
 			b.post(a, func() { b.handle(a, ev) })
 		}
 	}()
-	// Live updates only when the user opted in (realtime.go); core polls
-	// otherwise. Set before Boot so the socket is never opened unasked.
-	b.core.SetRealtime(a.realtimeOn())
+	// Live updates only when the user opted in (realtime.go) and the caller's
+	// realtime claim gate allows this session; core polls otherwise. Set before
+	// Boot so a conflicting or -no-realtime socket is never opened.
+	wantRT := a.realtimeOn() && (a.bgs.rtAllow == nil || a.bgs.rtAllow(b.core))
+	b.core.SetRealtime(wantRT)
 	a.attachOpenFiles(b.core)      // the Files sidebar's Recently viewed (files_open.go)
 	if b.core.S.HasCachedPrefs() { // the cached account theme paints the first frame
 		a.applyAccountPrefs(b.core.Prefs())
@@ -240,6 +247,7 @@ func (b *backend) start(a *App) {
 		// Taut or Slick runtime, plugin config, storage or slots)
 		b.pluginsOnce.Do(func() { close(b.pluginsReady) })
 	default:
+		a.setBGPluginPending()
 		if a.rv.inRun {
 			// The real window's launch. The runtimes are made at once:
 			// taut.New and slick.New install the user CSS and the Slick
@@ -317,10 +325,16 @@ func (b *backend) start(a *App) {
 			applog.Mark("sidebar-live", fmt.Sprintf("%d convs", len(snap.Convs)))
 			b.booted = time.Now()
 			a.runQueuedDetach(b) // a detach queued while this workspace started (background_session.go)
-			if a.router.Current() == "" {
-				a.openDefault()
-			} else if ch := a.router.Current().Channel(); ch != "" {
-				b.opened(ch) // started at once; a no-op unless that failed early
+			a.runQueuedBGSwitch(b)
+			if a.data != b {
+				return
+			}
+			if !a.consumePendingBGNav(b) {
+				if a.router.Current() == "" {
+					a.openDefault()
+				} else if ch := a.router.Current().Channel(); ch != "" {
+					b.opened(ch) // started at once; a no-op unless that failed early
+				}
 			}
 			if b.slick != nil { // the team id is certain now
 				a.slickRoute(a.router.Current())
@@ -344,6 +358,7 @@ func (b *backend) startDeferredTaut(a *App) {
 	}
 	b.tautDeferJS = false
 	startRuntimes(b.taut, b.slick)
+	a.runQueuedBGSwitch(b)
 }
 
 // startRuntimes starts Taut's and Slick's plugins (made with DeferStart;
@@ -1205,6 +1220,12 @@ func (b *backend) noteRun(f noteFlow, ev core.Event, resolved bool) {
 // Slack's showNotification thunk (plugins may change or drop it), then the
 // native desktop notification.
 func (b *backend) noteShowForeground(a *App, ev core.Event, c *convInfo) {
+	acct := WorkspaceAccountFor(b.core)
+	ledger := a.NotificationLedger()
+	if !ledger.Admit(Candidate{Account: acct, Eligible: true}, nil, channelTeamsFor(b.core, ev.Channel), ev.Channel, ev.TS) {
+		noteDecided(ev.Channel, ev.TS, noteSkipShown)
+		return
+	}
 	title, body := b.notifyTitle(ev, c), b.notifyBody(ev, c)
 	msg := notificationMessage(a.Taut(), ev)
 	note := a.messageNote(ev.Channel, ev.TS, ev.Msg.ThreadTS) // the toast's payload (notify.go)
@@ -1218,15 +1239,21 @@ func (b *backend) noteShowForeground(a *App, ev core.Event, c *convInfo) {
 	hidden := b.notifyHiddenBody(ev, c)
 	// in order with the other notifications (showNotification: taut.DispatchSeq)
 	noteDecided(ev.Channel, ev.TS, noteShow)
-	a.showNotification(map[string]any{"title": title, "message": msg, "body": body, "channelId": ev.Channel, "ts": ev.TS},
+	shown := false
+	a.showNotificationDone(map[string]any{"title": title, "message": msg, "body": body, "channelId": ev.Channel, "ts": ev.TS},
 		func(ctx context.Context, args map[string]any) (any, error) {
 			if t, text, ok := notificationText(args, msg, body); ok {
 				if b.core.Prefs().NoTextInNotifications {
 					text = hidden
 				}
-				a.notifyMessage(t, text, note)
+				shown = a.notifyMessage(t, text, note)
 			}
 			return nil, nil
+		},
+		func() {
+			if !shown {
+				ledger.Release(acct, ev.Channel, ev.TS)
+			}
 		})
 }
 
@@ -1246,10 +1273,17 @@ func (b *backend) noteShowForeground(a *App, ev core.Event, c *convInfo) {
 // lets it by (_clackToast; slick js 30_main.js), where they ask any other
 // dispatch over its arguments.
 func (a *App) showNotification(args map[string]any, native func(context.Context, map[string]any) (any, error)) {
+	a.showNotificationDone(args, native, nil)
+}
+
+func (a *App) showNotificationDone(args map[string]any, native func(context.Context, map[string]any) (any, error), done func()) {
 	args["_clackToast"] = true
 	taut.DispatchSeq(context.Background(), a.Taut(), "showNotification", args, native, func(_ any, err error) {
 		if err != nil {
 			log.Printf("ui: showNotification: %v", err)
+		}
+		if done != nil {
+			done()
 		}
 	})
 }

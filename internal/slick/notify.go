@@ -16,6 +16,12 @@ type NotificationOptions struct {
 	Silent   bool   `json:"silent"`
 }
 
+// HasNotificationFilters reports whether any running Slick plugin has
+// registered a notifications.filter callback. Safe from any goroutine.
+func (s *Slick) HasNotificationFilters() bool {
+	return s != nil && s.noteFilters.Load() > 0
+}
+
 // AllowNotification runs the main halves' notifications.filter chain over
 // a toast about to show, as Slick's Notification.prototype.show patch
 // does (src/desktop/pluginHost.ts): false when a filter doesn't permit it.

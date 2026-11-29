@@ -120,6 +120,7 @@ type BGMonitorConfig struct {
 	Sink    BGSink
 	Routes  *BGRoutes
 	Gate    func() bool
+	Ledger  *Ledger // optional shared cross-workspace dedup ledger
 
 	// OnUnread gets the account's unread summary after each change that can
 	// move it. It runs on the monitor's summary goroutine, never on the
@@ -170,7 +171,7 @@ func StartBGMonitor(cfg BGMonitorConfig) (*BGMonitor, error) {
 	if err := bgCheck(BGSession{Account: cfg.Account, Core: cfg.Core}, cfg.Sink, cfg.Gate); err != nil {
 		return nil, err
 	}
-	n, err := NewBGNotifier(BGSession{Account: cfg.Account, Core: cfg.Core, SelfID: cfg.Core.S.SelfID()},
+	n, err := NewBGNotifier(BGSession{Account: cfg.Account, Core: cfg.Core, SelfID: cfg.Core.S.SelfID(), Ledger: cfg.Ledger},
 		cfg.Sink, cfg.Routes, cfg.Gate)
 	if err != nil {
 		return nil, err
@@ -269,7 +270,7 @@ func StartBGMonitorFrom(h *BGHandoff, cfg BGMonitorConfig) (*BGMonitor, error) {
 	if cfg.Core == nil || cfg.Core.S == nil {
 		return nil, errors.New("background monitor: no account core")
 	}
-	n, err := NewBGNotifierFrom(h, BGSession{Account: cfg.Account, Core: cfg.Core, SelfID: cfg.Core.S.SelfID()},
+	n, err := NewBGNotifierFrom(h, BGSession{Account: cfg.Account, Core: cfg.Core, SelfID: cfg.Core.S.SelfID(), Ledger: cfg.Ledger},
 		cfg.Sink, cfg.Routes, cfg.Gate)
 	if err != nil {
 		return nil, err
@@ -292,8 +293,11 @@ func (m *BGMonitor) pump() {
 			return
 		case ev, ok := <-m.events:
 			if !ok {
-				m.setState(BGAccountEnded)
+				ended := m.setState(BGAccountEnded)
 				m.halt(true)
+				if ended && m.onLife != nil {
+					go m.onLife(BGLifecycle{Account: m.account, State: BGAccountEnded})
+				}
 				return
 			}
 			if m.ctx.Err() != nil {

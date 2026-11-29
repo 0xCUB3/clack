@@ -168,6 +168,12 @@ func (b *backend) desktopNotificationAfter(a *App, ev core.Event, resolved bool)
 	if c.Kind == "im" || c.Kind == "app" { // isIm (an app's DM too)
 		title = nsGrowl.T("New message from {name}", "name", c.Name)
 	}
+	acct := WorkspaceAccountFor(b.core)
+	ledger := a.NotificationLedger()
+	if !ledger.Admit(Candidate{Account: acct, Eligible: true}, nil, channelTeamsFor(b.core, e.Channel), e.Channel, at) {
+		skip(noteSkipShown)
+		return
+	}
 	note := a.messageNote(e.Channel, at, e.ThreadTS) // the toast's payload (notify.go): its click opens the thread at ts
 	note.pushChecked = true                          // notePushOn above
 	b.noteMarkShown(key)
@@ -180,14 +186,19 @@ func (b *backend) desktopNotificationAfter(a *App, ev core.Event, resolved bool)
 	// the message's content as the server wrote it (getServerFormattedContent),
 	// none when a plugin took the message away (StreamerMode); in order
 	// with the other notifications (backend.go showNotification)
-	a.showNotification(b.desktopNotificationArgs(ev.Raw, e.Channel), func(ctx context.Context, args map[string]any) (any, error) {
+	shown := false
+	a.showNotificationDone(b.desktopNotificationArgs(ev.Raw, e.Channel), func(ctx context.Context, args map[string]any) (any, error) {
 		m, _ := args["message"].(map[string]any)
 		if m == nil {
 			return nil, nil
 		}
 		body, _ := m["content"].(string)
-		a.notifyMessage(title, body, note)
+		shown = a.notifyMessage(title, body, note)
 		return nil, nil
+	}, func() {
+		if !shown {
+			ledger.Release(acct, e.Channel, at)
+		}
 	})
 }
 

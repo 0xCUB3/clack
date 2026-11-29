@@ -786,3 +786,201 @@ func TestRealOrchestratorFailedBootKeepsSavedAccount(t *testing.T) {
 		t.Fatalf("status = %+v; want failed", st)
 	}
 }
+
+func TestBackgroundTransientBootFailureRetriesAndRecovers(t *testing.T) {
+	f := newBGFake()
+	c := gridCreds("E1", "T1", "U1", "xoxd-retry")
+	key := workspaces.Key(c)
+	attempts := 0
+	deps := bgTestDeps(f, []workspaces.Account{bgAcct("one", c)}, false)
+	deps.RetryDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+	deps.Boot = func(ctx context.Context, s session) error {
+		f.mu.Lock()
+		attempts++
+		n := attempts
+		f.mu.Unlock()
+		if n == 1 {
+			return errors.New("temporary dns error")
+		}
+		return nil
+	}
+	b := mustBG(t, deps)
+	b.StartSaved()
+	waitFor(t, "retry to succeed", func() bool {
+		for _, st := range b.Status() {
+			if st.Key == key && st.State == BGReady {
+				return true
+			}
+		}
+		return false
+	})
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := f.buildCount(key); n != 2 {
+		t.Fatalf("builds = %d, want 2 (initial + 1 retry)", n)
+	}
+}
+
+func TestBackgroundBootRetryStopsAtLimit(t *testing.T) {
+	f := newBGFake()
+	c := gridCreds("E1", "T1", "U1", "xoxd-fail")
+	key := workspaces.Key(c)
+	f.bootErr[key] = errors.New("persistent error")
+	deps := bgTestDeps(f, []workspaces.Account{bgAcct("one", c)}, false)
+	deps.RetryDelays = []time.Duration{2 * time.Millisecond, 2 * time.Millisecond}
+	b := mustBG(t, deps)
+	b.StartSaved()
+	waitFor(t, "retries exhausted", func() bool {
+		return f.buildCount(key) == 3 && !b.deps.Pool.Has(key) && b.claims.count() == 0
+	})
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if st := statusOf(t, b, key); st.State != BGFailed || !strings.Contains(st.Reason, "persistent error") {
+		t.Fatalf("status = %+v; want failed after retries exhausted", st)
+	}
+}
+
+func TestBackgroundAuthFailureDoesNotRetry(t *testing.T) {
+	f := newBGFake()
+	c := slack.Creds{Team: "T1", UserID: "U1", Cookie: "xoxd-auth"}
+	key := workspaces.Key(c)
+	deps := bgTestDeps(f, []workspaces.Account{bgAcct("one", c)}, false)
+	deps.RetryDelays = []time.Duration{2 * time.Millisecond, 2 * time.Millisecond}
+	deps.Boot = func(context.Context, session) error { return errSignedOut }
+	b := mustBG(t, deps)
+	b.StartSaved()
+	time.Sleep(30 * time.Millisecond)
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := f.buildCount(key); n != 1 {
+		t.Fatalf("auth failure retried: builds = %d, want 1", n)
+	}
+}
+
+func TestSocketClaimsReplaceUpdatesRotatedCookie(t *testing.T) {
+	s := &socketClaims{held: map[string]string{}}
+	c1 := gridCreds("E1", "T1", "U1", "xoxd-old")
+	if _, ok := s.replace("E1/T1/U1", c1); !ok {
+		t.Fatal("initial replace failed")
+	}
+	c1Rot := gridCreds("E1", "T1", "U1", "xoxd-new")
+	if _, ok := s.replace("E1/T1/U1", c1Rot); !ok {
+		t.Fatal("cookie rotation replace failed")
+	}
+	if !s.holds("E1/T1/U1", c1Rot) {
+		t.Fatal("owner should hold rotated cookie")
+	}
+	if s.holds("E1/T1/U1", c1) {
+		t.Fatal("stale cookie hash should have been replaced")
+	}
+	// Another owner taking the rotated cookie must be refused.
+	if conf, ok := s.claim("T2/U2", slack.Creds{Cookie: "xoxd-new"}); ok || conf.Kind != "cookie" {
+		t.Fatalf("expected cookie conflict on rotated hash, got %+v ok=%v", conf, ok)
+	}
+}
+
+// Repro: live=B, StartSaved skips B; then B leaves foreground (DropClaims(B),
+// NoteLive(C)), and StartSaved must start B in the background without creating
+// duplicates on repeated calls.
+func TestBackgroundFormerActiveAccountStartsAfterSwitch(t *testing.T) {
+	f := newBGFake()
+	cB := slack.Creds{Team: "TB", UserID: "UB", Cookie: "xoxd-b"}
+	cC := slack.Creds{Team: "TC", UserID: "UC", Cookie: "xoxd-c"}
+	keyB := workspaces.Key(cB)
+	b := mustBG(t, bgTestDeps(f, []workspaces.Account{bgAcct("B", cB), bgAcct("C", cC)}, false))
+	t.Cleanup(func() { _ = b.Close() })
+
+	if _, ok := b.NoteLive(cB); !ok {
+		t.Fatal("NoteLive(B) refused")
+	}
+	b.StartSaved()
+	waitFor(t, "C ready", func() bool { return statusOf(t, b, workspaces.Key(cC)).State == BGReady })
+	if n := f.buildCount(keyB); n != 0 {
+		t.Fatalf("active account B was built %d times", n)
+	}
+	if st := statusOf(t, b, keyB); st.State != BGSkipped {
+		t.Fatalf("active account B status = %+v, want skipped", st)
+	}
+
+	// Switch foreground from B to C (non-pooled / Add workspace transition).
+	b.DropClaims(keyB)
+	if _, ok := b.NoteLive(cC); !ok {
+		t.Fatal("NoteLive(C) refused")
+	}
+	b.StartSaved()
+	waitFor(t, "former active B ready in background", func() bool {
+		return statusOf(t, b, keyB).State == BGReady
+	})
+	// Repeat StartSaved must not duplicate B.
+	b.StartSaved()
+	if n := f.buildCount(keyB); n != 1 {
+		t.Fatalf("B built %d times, want 1", n)
+	}
+}
+
+// A Grid-conflicting account refused with BGSwitch can start once the holder
+// releases its claims.
+func TestBackgroundRefusedAccountStartsAfterHolderDrops(t *testing.T) {
+	f := newBGFake()
+	cA := gridCreds("E1", "T1", "U1", "xoxd-a")
+	cB := gridCreds("E1", "T2", "U1", "xoxd-b")
+	keyA, keyB := workspaces.Key(cA), workspaces.Key(cB)
+	b := mustBG(t, bgTestDeps(f, []workspaces.Account{bgAcct("B", cB)}, false))
+	t.Cleanup(func() { _ = b.Close() })
+
+	if _, ok := b.NoteLive(cA); !ok {
+		t.Fatal("NoteLive(A) refused")
+	}
+	b.StartSaved()
+	if st := statusOf(t, b, keyB); st.State != BGSwitch {
+		t.Fatalf("B status = %+v, want switch to connect", st)
+	}
+	if f.buildCount(keyB) != 0 {
+		t.Fatal("refused B was built")
+	}
+
+	b.DropClaims(keyA)
+	b.StartSaved()
+	waitFor(t, "B ready after A dropped", func() bool {
+		return statusOf(t, b, keyB).State == BGReady
+	})
+	if n := f.buildCount(keyB); n != 1 {
+		t.Fatalf("B built %d times, want 1", n)
+	}
+}
+
+// Exhausting boot retries leaves the account eligible for a later StartSaved
+// once network conditions recover, rather than stuck until process restart.
+func TestBackgroundExhaustedRetriesCanRestartOnNextStartSaved(t *testing.T) {
+	f := newBGFake()
+	c := slack.Creds{Team: "T1", UserID: "U1", Cookie: "xoxd-recover"}
+	key := workspaces.Key(c)
+	f.bootErr[key] = errors.New("offline")
+	deps := bgTestDeps(f, []workspaces.Account{bgAcct("one", c)}, false)
+	deps.RetryDelays = []time.Duration{2 * time.Millisecond}
+	b := mustBG(t, deps)
+	t.Cleanup(func() { _ = b.Close() })
+
+	b.StartSaved()
+	waitFor(t, "retries exhausted", func() bool {
+		b.mu.Lock()
+		busy := b.inFlight[key]
+		b.mu.Unlock()
+		return f.buildCount(key) == 2 && !busy && !b.deps.Pool.Has(key)
+	})
+
+	f.mu.Lock()
+	delete(f.bootErr, key)
+	f.mu.Unlock()
+
+	b.StartSaved()
+	waitFor(t, "recovered after next StartSaved", func() bool {
+		return statusOf(t, b, key).State == BGReady
+	})
+	if n := f.buildCount(key); n != 3 {
+		t.Fatalf("builds = %d, want 3 (2 failed + 1 recovered)", n)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/some-du6e/clack/internal/core"
 	"github.com/some-du6e/clack/internal/desktop"
+	"github.com/some-du6e/clack/internal/fakeslack"
+	"github.com/some-du6e/clack/internal/imgcache"
 	"github.com/some-du6e/clack/internal/slack"
 	"github.com/some-du6e/clack/internal/store"
 	"github.com/some-du6e/clack/internal/ui"
@@ -436,7 +440,7 @@ func bgTestMons(t *testing.T) (*bgMonitors, *[]ui.BGMonitorConfig, *[]*bgTestMon
 	t.Helper()
 	var cfgs []ui.BGMonitorConfig
 	var mons []*bgTestMon
-	m := newBGMonitors(nil, nil, nil)
+	m := newBGMonitors(nil, nil, func() bool { return true }, nil, nil, nil, nil)
 	m.startFn = func(cfg ui.BGMonitorConfig) (bgMonitor, error) {
 		cfgs = append(cfgs, cfg)
 		mon := &bgTestMon{}
@@ -450,16 +454,50 @@ func bgTestMons(t *testing.T) (*bgMonitors, *[]ui.BGMonitorConfig, *[]*bgTestMon
 func bgTestSession(t *testing.T, c slack.Creds) session {
 	t.Helper()
 	cl := slack.New(c)
-	return session{c: cl, svc: core.New(cl, store.New(t.TempDir())), creds: c}
+	svc := core.New(cl, store.New(t.TempDir()))
+	t.Cleanup(func() { _ = svc.Close() })
+	return session{c: cl, svc: svc, creds: c}
 }
 
-func TestBGNotifyRoutableStaysClosed(t *testing.T) {
-	ok, why := bgNotifyRoutable()
-	if ok {
-		t.Fatal("background sessions must stay off until the click route is verified")
+func TestBGNotifyRoutableChecksAppNotifier(t *testing.T) {
+	if ok, why := bgNotifyRoutable(nil); ok || why == "" {
+		t.Fatalf("nil app should not be routable: ok=%v why=%q", ok, why)
 	}
-	if !strings.Contains(why, "click") {
-		t.Fatalf("the reason should name the click route, got %q", why)
+	a := ui.New(ui.Options{ConfigDir: t.TempDir(), NoRealtime: true}, imgcache.New(nil, "", nil))
+	ok, why := bgNotifyRoutable(a)
+	if !desktop.UserNotificationsAvailable() {
+		// Outside Clack.app on macOS (or unsupported OS), UNUserNotificationCenter
+		// is unavailable and bgNotifyRoutable must fail closed with a clear reason.
+		if ok {
+			t.Fatal("bare macOS binary without Clack.app must fail closed")
+		}
+		if why == "" {
+			t.Fatal("missing reason when OS notifications are unavailable")
+		}
+		if _, err := a.NewBGOSSink(ui.NewBGRoutes(nil), func(string) bool { return false }); err == nil {
+			t.Fatal("NewBGOSSink should refuse when no OS notifier is available")
+		}
+	}
+}
+
+func TestBGMonitorsDefaultGateFollowsDeviceGate(t *testing.T) {
+	on := true
+	var cfgs []ui.BGMonitorConfig
+	m := newBGMonitors(nil, nil, func() bool { return on }, nil, nil, nil, nil)
+	m.startFn = func(cfg ui.BGMonitorConfig) (bgMonitor, error) {
+		cfgs = append(cfgs, cfg)
+		return &bgTestMon{}, nil
+	}
+	a := bgTestSession(t, slack.Creds{Token: "xoxc-fake", Cookie: "xoxd-fake", Team: "T1", UserID: "U1"})
+	if err := m.start("T1/U1", a); err != nil {
+		t.Fatal(err)
+	}
+	if !cfgs[0].Gate() {
+		t.Fatal("background monitor gate should allow delivery when device notifications are on")
+	}
+	on = false
+	if cfgs[0].Gate() {
+		t.Fatal("background monitor gate must stop delivery when device notifications turn off")
 	}
 }
 
@@ -525,42 +563,84 @@ func TestBGMonitorSignedOutReachesManagerForItsAccountOnly(t *testing.T) {
 	}
 }
 
-func TestBGSinkWithoutOSRouteShowsNothing(t *testing.T) {
-	s := &bgOSSink{shown: map[string][]ui.BGActivation{}}
-	err := s.Show(ui.BGToast{ID: "x", Activation: ui.BGActivation{Account: "T1/U1", Team: "T1"}})
-	if !errors.Is(err, errBGNoOSRoute) {
-		t.Fatalf("no OS route should refuse the toast, got %v", err)
+func TestBGMonitorReRegistrationAfterSignedOutAndEndedWithGenerationGuard(t *testing.T) {
+	m, cfgs, _ := bgTestMons(t)
+	var gone, cleared []string
+	m.signedOut = func(key string) { gone = append(gone, key) }
+	m.clearUnread = func(key string) { cleared = append(cleared, key) }
+
+	s1 := bgTestSession(t, slack.Creds{Token: "xoxc-1", Cookie: "xoxd-1", Team: "T1", UserID: "U1"})
+	s2 := bgTestSession(t, slack.Creds{Token: "xoxc-2", Cookie: "xoxd-2", Team: "T1", UserID: "U1"})
+	s3 := bgTestSession(t, slack.Creds{Token: "xoxc-3", Cookie: "xoxd-3", Team: "T1", UserID: "U1"})
+
+	// Gen 1 signs out -> live entry removed so gen 2 can register.
+	if err := m.start("T1/U1", s1); err != nil {
+		t.Fatalf("start gen 1: %v", err)
 	}
-	if len(s.shown) != 0 {
-		t.Fatal("a toast that wasn't shown must not be recorded for a click")
+	cfg1 := (*cfgs)[0]
+	cfg1.OnLifecycle(ui.BGLifecycle{Account: "T1/U1", State: ui.BGAccountSignedOut, Code: "invalid_auth"})
+	if len(gone) != 1 || len(cleared) != 1 {
+		t.Fatalf("gen 1 sign-out: gone=%v cleared=%v, want 1 each", gone, cleared)
 	}
+
+	if err := m.start("T1/U1", s2); err != nil {
+		t.Fatalf("re-register after sign-out failed: %v", err)
+	}
+	cfg2 := (*cfgs)[1]
+
+	// Late stale callback from gen 1 must not remove gen 2 or re-trigger sign-out.
+	cfg1.OnLifecycle(ui.BGLifecycle{Account: "T1/U1", State: ui.BGAccountSignedOut, Code: "invalid_auth"})
+	cfg1.OnLifecycle(ui.BGLifecycle{Account: "T1/U1", State: ui.BGAccountEnded})
+	if len(gone) != 1 || len(cleared) != 1 {
+		t.Fatalf("stale gen 1 callback affected gen 2: gone=%v cleared=%v", gone, cleared)
+	}
+	if err := m.start("T1/U1", s3); err == nil {
+		t.Fatal("gen 2 should still be active after stale gen 1 callbacks")
+	}
+
+	// Ordinary core release (BGAccountEnded) on gen 2 removes it so gen 3 can register.
+	cfg2.OnLifecycle(ui.BGLifecycle{Account: "T1/U1", State: ui.BGAccountEnded})
+	if len(cleared) != 2 || len(gone) != 1 {
+		t.Fatalf("gen 2 ended: gone=%v cleared=%v, want 1 sign-out and 2 clears", gone, cleared)
+	}
+	if err := m.start("T1/U1", s3); err != nil {
+		t.Fatalf("re-register after core ended failed: %v", err)
+	}
+	m.stopAll()
 }
 
-func TestBGClickResolvesOnlyToOneAccount(t *testing.T) {
-	s := &bgOSSink{shown: map[string][]ui.BGActivation{}}
-	s.shown["one"] = []ui.BGActivation{{Account: "T1/U1", Team: "T1", Channel: "C1", TS: "1.0"}}
-	s.shown["two"] = []ui.BGActivation{{Account: "T1/U1", Team: "T1"}, {Account: "T2/U2", Team: "T2"}}
+func TestForegroundCookieRotationUpdatesClaims(t *testing.T) {
+	l, p, live := integSetup(t)
+	bg, err := newBackgroundSessions(bgTestDeps(newBGFake(), nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bg.Close() })
+	l.hub.onRotate = func(c slack.Creds) { bg.UpdateClaims(c) }
+	w := &bgWire{hub: l.hub, pool: p, bg: bg}
+	w.noteForeground(live)
 
-	c, ok := s.clickFor("one")
-	if !ok || c.Account != "T1/U1" || c.Team != "T1" || c.ID != "one" {
-		t.Fatalf("a single-account toast should resolve to that account, got %+v %v", c, ok)
+	oldCreds := live.c.SessionCreds()
+	poolRotate(live, "xoxd-fg-rotated")
+	newCreds := live.c.SessionCreds()
+
+	if !bg.HasClaims(newCreds) {
+		t.Fatal("foreground cookie rotation did not update socketClaims")
 	}
-	if _, ok := s.clickFor("two"); ok {
-		t.Fatal("a toast shown for two accounts must route nowhere")
+	if bg.claims.holds(workspaces.Key(oldCreds), oldCreds) {
+		t.Fatal("stale foreground cookie hash remained claimed after rotation")
 	}
-	if _, ok := s.clickFor("missing"); ok {
-		t.Fatal("an unknown toast must route nowhere")
-	}
-	// the registry never issued these, so nothing is opened
-	routed := 0
-	routes := ui.NewBGRoutes(func(ui.BGActivation) { routed++ })
-	if routeBGClick(s, routes, desktop.UserNotificationEvent{ID: "one", Kind: "click"}) || routed != 0 {
-		t.Fatal("a click the registry didn't issue must not open anything")
+	other := poolDeskCreds(2)
+	other.Cookie = "xoxd-fg-rotated"
+	if conf, ok := bg.claims.claim(workspaces.Key(other), other); ok || conf.Kind != "cookie" {
+		t.Fatalf("other account claimed rotated foreground cookie: conf=%+v ok=%v", conf, ok)
 	}
 }
 
 func TestMoveMonitorsGivesWindowMonitorToItsAccount(t *testing.T) {
 	m, cfgs, mons := bgTestMons(t)
+	var cleared []string
+	m.clearUnread = func(k string) { cleared = append(cleared, k) }
 	w := &bgWire{mons: m}
 	a := bgTestSession(t, slack.Creds{Token: "xoxc-fake", Cookie: "xoxd-fake", Team: "T1", UserID: "U1"})
 	b := bgTestSession(t, slack.Creds{Token: "xoxc-fake", Cookie: "xoxd-other", Team: "T2", UserID: "U2"})
@@ -572,8 +652,354 @@ func TestMoveMonitorsGivesWindowMonitorToItsAccount(t *testing.T) {
 	if (*mons)[0].stops != 1 {
 		t.Fatal("the target account's monitor should stop: the window owns it now")
 	}
+	if len(cleared) != 1 || cleared[0] != "T2/U2" {
+		t.Fatalf("stopping target monitor should clear its background unread, got %v", cleared)
+	}
 	if len(*cfgs) != 2 || (*cfgs)[1].Account != "T1/U1" {
 		t.Fatalf("the parked session should get a monitor, got %d starts", len(*cfgs))
 	}
 	m.stopAll()
+}
+
+func TestRealtimeAllowedRespectsClaimsAndNoRealtime(t *testing.T) {
+	l, p, live := integSetup(t)
+	bg, err := newBackgroundSessions(bgTestDeps(newBGFake(), nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bg.Close() })
+	w := &bgWire{hub: l.hub, pool: p, bg: bg}
+
+	// Before claiming, realtimeAllowed refuses opening a socket.
+	if w.realtimeAllowed(live.svc) {
+		t.Fatal("realtimeAllowed must refuse a core that does not hold its claims")
+	}
+	w.noteForeground(live)
+	if !w.realtimeAllowed(live.svc) {
+		t.Fatal("realtimeAllowed must allow the foreground core once it holds its claims")
+	}
+	// Another session sharing live's cookie is refused by noteForeground and kept off realtime.
+	c2 := poolDeskCreds(2)
+	c2.Cookie = live.c.SessionCreds().Cookie
+	s2 := integBuild(t, l.hub)(c2)
+	s2.svc.SetRealtime(true)
+	if err := p.Park(integBuild(t, l.hub)(poolDeskCreds(3)), true); err != nil {
+		t.Fatal(err)
+	}
+	// Put live in pool so noteForeground(s2) keeps live's claims and conflicts with s2.
+	if err := p.Park(live, true); err == nil {
+		t.Fatal("expected live park error")
+	}
+	// Claim c2's cookie under a third pooled account and verify noteForeground denies realtime on s2.
+	c3 := poolDeskCreds(3)
+	c3.Cookie = c2.Cookie
+	bg.claims.release(workspaces.Key(live.c.SessionCreds()))
+	if _, ok := bg.claims.claim(workspaces.Key(c3), c3); !ok {
+		t.Fatal("claim c3 failed")
+	}
+	w.noteForeground(s2)
+	if s2.svc.Realtime() {
+		t.Fatal("noteForeground left realtime on despite an identity conflict")
+	}
+	if w.realtimeAllowed(s2.svc) {
+		t.Fatal("realtimeAllowed must return false when another account holds the claims")
+	}
+	bg.deps.NoRealtime = true
+	if w.realtimeAllowed(live.svc) {
+		t.Fatal("realtimeAllowed must return false when -no-realtime is set")
+	}
+}
+
+// fakeBGSink records delivered background toasts for end-to-end tests.
+type fakeBGSink struct {
+	mu     sync.Mutex
+	toasts []ui.BGToast
+}
+
+func (s *fakeBGSink) Show(t ui.BGToast) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.toasts = append(s.toasts, t)
+	return nil
+}
+
+func (s *fakeBGSink) snapshot() []ui.BGToast {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]ui.BGToast(nil), s.toasts...)
+}
+
+// rewriteHostRT routes requests for a test https://*.slack.com host to a local
+// fakeslack loopback server so CheckCredsHosts stays intact during e2e tests.
+type rewriteHostRT struct {
+	base   http.RoundTripper
+	target *url.URL
+}
+
+func (r rewriteHostRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	u := *clone.URL
+	u.Scheme = r.target.Scheme
+	u.Host = r.target.Host
+	if strings.EqualFold(clone.Header.Get("Upgrade"), "websocket") {
+		u.Path = "/ws"
+	}
+	clone.URL = &u
+	clone.Host = r.target.Host
+	return r.base.RoundTrip(clone)
+}
+
+// TestEndToEndBackgroundWorkspaceNotificationsBadgesAndClickSwitch exercises
+// two real fakeslack servers, real accountHub/accountPool/backgroundSessions,
+// bgMonitors, ui.App, BGRoutes, unread badges, cookie rotation, click-to-switch
+// promotion without duplicate builds, and cross-workspace dedup.
+func TestEndToEndBackgroundWorkspaceNotificationsBadgesAndClickSwitch(t *testing.T) {
+	fsA, err := fakeslack.Start(fakeslack.Small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fsA.Close() })
+	fsB, err := fakeslack.Start(fakeslack.Small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fsB.Close() })
+
+	urlA, err := url.Parse(fsA.Creds().TeamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	urlB, err := url.Parse(fsB.Creds().TeamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure workspace B with loud prefs on its channels so background messages notify.
+	chB := fsB.ChannelIDs()[0]
+	fsB.SetPrefs(map[string]any{
+		"all_notifications_prefs": fmt.Sprintf(`{"channels":{"%s":{"muted":false,"desktop":"all"}},"global":{"desktop":"all"}}`, chB),
+	})
+
+	l, p := poolSetup(t)
+	credsA := fsA.Creds()
+	credsA.Team, credsA.UserID, credsA.EnterpriseID = "T0E2EAAA", "U0E2EAAA", ""
+	credsA.TeamURL, credsA.EnterpriseURL = "https://e2e-a.slack.com/", ""
+	credsA.Session = slack.SessionDesktop
+	credsA.Cookie = "xoxd-e2e-aaa"
+	credsB := fsB.Creds()
+	credsB.Team, credsB.UserID, credsB.EnterpriseID = "T0E2EBBB", "U0E2EBBB", ""
+	credsB.TeamURL, credsB.EnterpriseURL = "https://e2e-b.slack.com/", ""
+	credsB.Session = slack.SessionDesktop
+	credsB.Cookie = "xoxd-e2e-bbb"
+	keyA, keyB := workspaces.Key(credsA), workspaces.Key(credsB)
+
+	if err := l.ws.Upsert(credsB, "Workspace B"); err != nil {
+		t.Fatal(err)
+	}
+
+	targets := map[string]*url.URL{keyA: urlA, keyB: urlB}
+	var mu sync.Mutex
+	builds := map[string]int{}
+	build := func(c slack.Creds) session {
+		key := workspaces.Key(c)
+		mu.Lock()
+		builds[key]++
+		mu.Unlock()
+		s := integBuild(t, l.hub)(c)
+		if u := targets[key]; u != nil {
+			s.c.HTTP.Transport = rewriteHostRT{base: s.c.HTTP.Transport, target: u}
+			s.c.EdgeURL = strings.TrimSuffix(u.String(), "/") + "/api/edge/"
+		}
+		return s
+	}
+
+	home := t.TempDir()
+	app := ui.New(ui.Options{ConfigDir: home}, imgcache.New(nil, "", nil))
+	bgw := &bgWire{app: app, hub: l.hub, pool: p}
+	sink := &fakeBGSink{}
+	routes := ui.NewBGRoutes(func(act ui.BGActivation) {
+		out, err := bgw.handoff(act.Account, app.Core())
+		if err != nil {
+			t.Errorf("click handoff failed: %v", err)
+			return
+		}
+		if !out.Taken || out.Attach == nil {
+			t.Errorf("click handoff was not taken: %+v", out)
+			return
+		}
+		out.Attach()
+	})
+
+	var unreadsMu sync.Mutex
+	unreadB := core.UnreadSummary{}
+	bgw.mons = newBGMonitors(
+		sink, routes, app.BackgroundNotifyGate(), app.NotificationLedger(),
+		func(account string, s core.UnreadSummary) {
+			app.SetBackgroundUnread(account, s)
+			if account == keyB {
+				unreadsMu.Lock()
+				unreadB = s
+				unreadsMu.Unlock()
+			}
+		},
+		app.ClearBackgroundUnread,
+		func(key string) {
+			app.PurgeNotificationAccount(p.Core(key))
+			app.ClearBackgroundUnread(key)
+			if bgw.bg != nil {
+				bgw.bg.DropClaims(key)
+			}
+			_ = p.Drop(key)
+		},
+	)
+	p.onRotate = func(c slack.Creds) {
+		if bgw.bg != nil {
+			bgw.bg.UpdateClaims(c)
+		}
+	}
+
+	bg, err := newBackgroundSessions(bgDeps{
+		Pool:        p,
+		Saved:       l.hub.accounts,
+		Blocked:     l.hub.blocks,
+		Build:       build,
+		Prepare:     func(session) {},
+		Activate:    func(s session) { s.c.FlushSession() },
+		SetRealtime: setSessionRealtime,
+		Boot: func(ctx context.Context, s session) error {
+			if err := bootSessionCore(ctx, s); err != nil {
+				return err
+			}
+			// Keep fakeslack's team id distinct per server for routing checks.
+			s.svc.S.Lock()
+			s.svc.S.TeamID = s.c.SessionCreds().Team
+			s.svc.S.TeamName = "Workspace B"
+			s.svc.S.Unlock()
+			return bgw.mons.start(workspaces.Key(s.c.SessionCreds()), s)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgw.bg = bg
+	t.Cleanup(func() {
+		bgw.mons.stopAll()
+		_ = bg.Close()
+	})
+
+	attach := func(s session) {
+		bgw.noteForeground(s)
+		app.Attach(s.svc, home)
+	}
+	bgw.attach = attach
+	app.SetSwitchHandoff(bgw.handoff)
+	app.SetRealtimeAllowed(bgw.realtimeAllowed)
+	app.SetCurrentWorkspaceID(l.hub.liveKey)
+	app.SetSwitchAccount(func(slack.Creds) {
+		t.Error("SwitchAccount must not be called when promoting a pooled background session")
+	})
+	app.SetWorkspaceHandlers(
+		func() []ui.Workspace {
+			return []ui.Workspace{{ID: keyA, Name: "Workspace A"}, {ID: keyB, Name: "Workspace B"}}
+		},
+		func() {},
+		func(id string) {
+			if acc, ok := resolveAccount(l.hub.accounts(), id); ok {
+				app.SwitchWorkspace(acc.Creds)
+			}
+		},
+	)
+
+	// 1. Sign in and boot Workspace A in the foreground.
+	sessA, _, err := l.hub.signIn(build, credsA, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := sessA.svc.Boot(ctx); err != nil {
+		t.Fatalf("boot A: %v", err)
+	}
+	attach(sessA)
+
+	// 2. Start saved background Workspace B and wait until ready & connected.
+	bg.StartSaved()
+	waitFor(t, "workspace B ready", func() bool {
+		for _, st := range bg.Status() {
+			if st.Key == keyB && st.State == BGReady {
+				return true
+			}
+		}
+		return false
+	})
+	coreB := p.Core(keyB)
+	if coreB == nil {
+		t.Fatal("workspace B core is not pooled")
+	}
+	waitFor(t, "workspace B websocket connected", func() bool { return coreB.Snapshot().Connected })
+
+	// 3. Inject a realtime message on Workspace B mentioning the viewer.
+	const msgTS = "1762900123.000400"
+	fsB.Push(map[string]any{
+		"type":    "message",
+		"channel": chB,
+		"user":    "U0OTHERUSER",
+		"text":    "hello <@" + coreB.S.SelfID() + "> from B",
+		"ts":      msgTS,
+	})
+	waitFor(t, "background toast for workspace B", func() bool { return len(sink.snapshot()) >= 1 })
+	toasts := sink.snapshot()
+	toast := toasts[0]
+	if toast.Account != keyB || toast.Team != "T0E2EBBB" || toast.Activation.Channel != chB || toast.Activation.TS != msgTS {
+		t.Fatalf("unexpected background toast: %+v", toast)
+	}
+	waitFor(t, "background unread summary for workspace B", func() bool {
+		unreadsMu.Lock()
+		defer unreadsMu.Unlock()
+		return unreadB.Desktop.HasUnreads || unreadB.Desktop.Count > 0 || unreadB.HomeUnread || unreadB.DMUnread
+	})
+
+	// 4. Rotate cookie on background Workspace B: persists to workspaces.json,
+	// does not touch creds.json, and updates socketClaims.
+	p.h.mu.Lock()
+	sessB := p.entries[keyB].s
+	p.h.mu.Unlock()
+	poolRotate(sessB, "xoxd-e2e-bbb-rotated")
+	if got, ok := poolStored(l, keyB); !ok || got != "xoxd-e2e-bbb-rotated" {
+		t.Fatalf("rotated B cookie = %q (ok %v)", got, ok)
+	}
+	if got := poolCredsCookie(t, l); got != "xoxd-e2e-aaa" {
+		t.Fatalf("creds.json cookie modified by background rotation: %q", got)
+	}
+	if !bg.HasClaims(sessB.c.SessionCreds()) {
+		t.Fatal("socketClaims did not update for rotated B cookie")
+	}
+
+	// 5. Click the OS toast: promotes B in-place (zero duplicate build),
+	// parks A alive in the pool, and keeps B's core intact.
+	if !routes.Activate(ui.BGClick{Account: toast.Account, ID: toast.ID, Team: toast.Team}) {
+		t.Fatal("BGRoutes.Activate refused a valid background toast click")
+	}
+	// Run posted UI closures synchronously on this goroutine using a small drain loop.
+	waitFor(t, "click-to-switch promotion to B", func() bool {
+		// App has no window loop running here; drain via Post barrier is internal,
+		// so test promotion via handoff directly if Post queue isn't drained externally.
+		return l.hub.liveKey() == keyB || app.Core() == coreB
+	})
+	if !p.Has(keyA) {
+		t.Fatal("workspace A was not parked in the pool on promotion")
+	}
+	if sessA.svc.Released() {
+		t.Fatal("parked workspace A core was released")
+	}
+	mu.Lock()
+	bBuilds := builds[keyB]
+	mu.Unlock()
+	if bBuilds != 1 {
+		t.Fatalf("workspace B built %d times, want 1 (in-place promotion)", bBuilds)
+	}
+	// Ledger must already record (chB, msgTS) so promotion cannot duplicate it.
+	if !app.NotificationLedger().Shown(ui.WorkspaceAccountFor(coreB), chB, msgTS) {
+		t.Fatal("shared notification ledger did not record background toast")
+	}
 }

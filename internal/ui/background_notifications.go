@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"log"
 	"sync"
 	"time"
 
@@ -46,6 +45,7 @@ type BGSession struct {
 	Account string    // the account's stable key; unique per session, required
 	Core    *core.App // the account's own core, required; never the foreground's
 	SelfID  string    // the viewer's user id (backend.selfID)
+	Ledger  *Ledger   // optional shared cross-workspace dedup ledger
 }
 
 // BGSink is the OS side: it shows one toast. It is called on the session's
@@ -63,6 +63,7 @@ type BGActivation struct {
 	Channel  string
 	TS       string
 	ThreadTS string
+	SavedKey string // non-empty for a Later reminder (core.SavedItemID)
 }
 
 // BGToast is one message notification as its own session decided it
@@ -171,6 +172,7 @@ type BGNotifier struct {
 	sink   BGSink
 	routes *BGRoutes
 	gate   func() bool
+	ledger *Ledger
 
 	mu      sync.Mutex // q, running, stopped
 	q       []func()
@@ -185,7 +187,7 @@ func NewBGNotifier(s BGSession, sink BGSink, routes *BGRoutes, gate func() bool)
 	if err := bgCheck(s, sink, gate); err != nil {
 		return nil, err
 	}
-	return newBGNotifier(s.Account, &backend{core: s.Core, selfID: s.SelfID}, sink, routes, gate), nil
+	return newBGNotifier(s.Account, &backend{core: s.Core, selfID: s.SelfID}, sink, routes, gate, s.Ledger), nil
 }
 
 func bgCheck(s BGSession, sink BGSink, gate func() bool) error {
@@ -204,9 +206,9 @@ func bgCheck(s BGSession, sink BGSink, gate func() bool) error {
 
 // newBGNotifier starts the session's queue on b, with a fresh context: the
 // lookups and continuations of b run under it.
-func newBGNotifier(key string, b *backend, sink BGSink, routes *BGRoutes, gate func() bool) *BGNotifier {
+func newBGNotifier(key string, b *backend, sink BGSink, routes *BGRoutes, gate func() bool, ledger *Ledger) *BGNotifier {
 	b.ctx, b.cancel = context.WithCancel(context.Background())
-	return &BGNotifier{key: key, b: b, sink: sink, routes: routes, gate: gate}
+	return &BGNotifier{key: key, b: b, sink: sink, routes: routes, gate: gate, ledger: ledger}
 }
 
 // Account is the session's key.
@@ -341,14 +343,15 @@ func (n *BGNotifier) show(ev core.Event, c *convInfo) {
 	} else {
 		t.ID = shellNoteID(team, ev.TS)
 	}
-	noteDecided(ev.Channel, ev.TS, noteShow)
 	if !n.gate() {
+		noteDecided(ev.Channel, ev.TS, noteShow)
 		return
 	}
-	n.routes.remember(t)
-	if err := n.sink.Show(t); err != nil {
-		log.Printf("notify: background toast not shown: %v", err)
+	if !n.deliverDedup(t, ev.Channel, ev.TS, true) {
+		noteDecided(ev.Channel, ev.TS, noteSkipShown)
+		return
 	}
+	noteDecided(ev.Channel, ev.TS, noteShow)
 }
 
 // team is the session's team id and name (the store's, under its lock).
@@ -411,5 +414,5 @@ func NewBGNotifierFrom(h *BGHandoff, s BGSession, sink BGSink, routes *BGRoutes,
 	}
 	h.used = true
 	h.b.core, h.b.selfID = s.Core, s.SelfID
-	return newBGNotifier(s.Account, h.b, sink, routes, gate), nil
+	return newBGNotifier(s.Account, h.b, sink, routes, gate, s.Ledger), nil
 }

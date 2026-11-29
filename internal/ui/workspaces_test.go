@@ -571,6 +571,12 @@ func fakeWorkspaceApp(t *testing.T) (*fakeslack.Server, string, *App) {
 	cache := filepath.Join(home, "cache")
 	images := imgcache.New(fs.Fetch, "", nil)
 	a := New(Options{ConfigDir: home, NoRealtime: true}, images)
+	t.Cleanup(func() {
+		if a.data != nil {
+			<-a.data.stop()
+			a.data = nil
+		}
+	})
 	sh := theme.NewShaper()
 	a.th.SetShapers(sh, sh)
 	a.SetLogin(func(slack.SignInInput) error { return nil })

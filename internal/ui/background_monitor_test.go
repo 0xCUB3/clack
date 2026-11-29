@@ -110,10 +110,12 @@ func (f *bgFeed) end() { f.once.Do(func() { close(f.ch) }) }
 // are injected by the tests.
 func bgTestCore(t *testing.T) *core.App {
 	t.Helper()
-	return core.New(slack.New(slack.Creds{
+	c := core.New(slack.New(slack.Creds{
 		Token: "xoxc-test", Cookie: "test", Team: "T1", UserID: "U1",
 		TeamURL: "http://127.0.0.1:1/",
 	}), store.New(t.TempDir()))
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
 func bgNoDND(context.Context) error { return nil }
@@ -369,7 +371,11 @@ func TestBGMonitorStopIsIdempotentAndQuiet(t *testing.T) {
 func TestBGMonitorCoreEndsSubscriptionEnds(t *testing.T) {
 	c := bgTestCore(t)
 	f, r := newBGFeed(), &bgRec{}
-	m, err := startBGMonitor(BGMonitorConfig{Account: "acct-a", Core: c, subscribe: f.subscribe, loadDND: bgNoDND}, r)
+	endedCh := make(chan BGLifecycle, 1)
+	m, err := startBGMonitor(BGMonitorConfig{
+		Account: "acct-a", Core: c, subscribe: f.subscribe, loadDND: bgNoDND,
+		OnLifecycle: func(ev BGLifecycle) { endedCh <- ev },
+	}, r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,6 +383,14 @@ func TestBGMonitorCoreEndsSubscriptionEnds(t *testing.T) {
 	<-m.Done()
 	if m.State() != BGAccountEnded {
 		t.Fatalf("state %v, want ended", m.State())
+	}
+	select {
+	case ev := <-endedCh:
+		if ev.State != BGAccountEnded || ev.Account != "acct-a" {
+			t.Fatalf("lifecycle = %+v, want BGAccountEnded for acct-a", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnLifecycle did not receive BGAccountEnded when core closed subscription")
 	}
 	if f.unsubs.Load() != 1 || r.closes.Load() != 1 {
 		t.Fatalf("unsubs %d closes %d", f.unsubs.Load(), r.closes.Load())
@@ -420,6 +434,7 @@ func TestBGMonitorAttachedBackgroundEndToEnd(t *testing.T) {
 	credsB := fsB.Creds()
 	credsB.Team, credsB.EnterpriseID, credsB.EnterpriseToken = "T0BFAKE002", "", ""
 	cB := core.New(slack.New(credsB), store.New(t.TempDir()))
+	t.Cleanup(func() { _ = cB.Close() })
 	cB.S.Lock()
 	cB.S.TeamID = "T0BFAKE002"
 	cB.S.Unlock()

@@ -68,7 +68,9 @@ func themeSwitchTo(t *testing.T, a *App, old *backend, fs *fakeslack.Server) *ba
 	t.Helper()
 	staleSwitch(t, a, old)
 	cacheNew := t.TempDir()
-	a.Attach(core.New(slack.New(fs.Creds()), store.New(cacheNew)), cacheNew)
+	nc := core.New(slack.New(fs.Creds()), store.New(cacheNew))
+	t.Cleanup(func() { _ = nc.Close() })
+	a.Attach(nc, cacheNew)
 	sess := a.data
 	sess.start(a)
 	t.Cleanup(func() { <-sess.stop() })

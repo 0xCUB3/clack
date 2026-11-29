@@ -3,11 +3,14 @@ package ui
 import (
 	"slices"
 	"sync"
+
+	"github.com/some-du6e/clack/internal/core"
 )
 
 // Grid notification ownership and duplicate suppression. Pure decision
-// logic plus an in-memory ledger: no Slack calls, no clock, no store, no UI.
-// Nothing here is wired into the notification path yet.
+// logic plus an in-memory ledger shared by foreground and background
+// notification paths (backend.go, notify_threads.go, notify_saved.go,
+// background_notifications.go, background_events.go).
 //
 // Order of a decision, for one signed-in account's view of one message:
 //
@@ -39,6 +42,54 @@ import (
 //
 // Cross-user suppression never happens. Ownership and dedup only look at
 // candidates whose Recipient is the same person.
+
+// WorkspaceAccountFor derives the notification dedup identity of core c from
+// its credentials and self user (including EnterpriseUser on Enterprise Grid).
+func WorkspaceAccountFor(c *core.App) WorkspaceAccount {
+	if c == nil {
+		return WorkspaceAccount{}
+	}
+	var acct WorkspaceAccount
+	if c.C != nil {
+		cr := c.C.SessionCreds()
+		acct.Enterprise = cr.EnterpriseID
+		acct.Team = cr.Team
+		acct.User = cr.UserID
+	}
+	if c.S != nil {
+		c.S.RLock()
+		if acct.Team == "" {
+			acct.Team = c.S.TeamID
+		}
+		if acct.User == "" {
+			acct.User = c.S.Self.ID
+		}
+		if eu := c.S.Self.EnterpriseUser; eu != nil {
+			if acct.Enterprise == "" {
+				acct.Enterprise = eu.EnterpriseID
+			}
+			acct.EnterpriseUser = eu.ID
+		}
+		c.S.RUnlock()
+	}
+	return acct
+}
+
+// channelTeamsFor reads channel chID's Grid team metadata from c's store.
+func channelTeamsFor(c *core.App, chID string) ChannelTeams {
+	if c == nil || c.S == nil || chID == "" {
+		return ChannelTeams{}
+	}
+	conv, ok := c.S.Conv(chID)
+	if !ok {
+		return ChannelTeams{}
+	}
+	return ChannelTeams{
+		Context:  conv.ContextTeamID,
+		Host:     conv.ConversationHostID,
+		Internal: conv.InternalTeamIDs,
+	}
+}
 
 // LedgerLimit is how many shown notifications one recipient's ledger keeps.
 const LedgerLimit = 100

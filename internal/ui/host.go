@@ -492,7 +492,7 @@ func (a *App) windowTitle() string {
 		b.WriteString(" - ")
 	}
 	b.WriteString(a.teamName())
-	if n := a.desktopUnreads().Count; n > 0 { // DocumentTitle: appBadgeCount
+	if n := a.foregroundDesktopUnreads().Count; n > 0 { // DocumentTitle: appBadgeCount for the open workspace
 		b.WriteString(" - ")
 		b.WriteString(itoa(n))
 		if n == 1 {
@@ -508,16 +508,34 @@ func (a *App) windowTitle() string {
 	return b.String()
 }
 
-// desktopUnreads is Slack's getDesktopUnreads: the app badge count
-// (getAppBadgeCount) the window title, the Dock and the taskbar overlay
-// all show, and whether the Dock shows "•" without one (core app_badge.go).
-func (a *App) desktopUnreads() core.DesktopUnreads {
+// foregroundDesktopUnreads is Slack's getDesktopUnreads for the open workspace.
+func (a *App) foregroundDesktopUnreads() core.DesktopUnreads {
 	m := a.model()
 	bullet := !uipref.Get().NoMacBullet
 	if a.data == nil || a.data.core == nil {
 		return core.DesktopUnreads{Count: m.HomeCount, HasUnreads: m.HomeUnread || m.DMUnread, Bullet: bullet}
 	}
 	return a.data.core.DesktopUnreads(m.HomeCount, m.HomeUnread || m.DMUnread, bullet)
+}
+
+// desktopUnreads is Slack's getDesktopUnreads summed across the open workspace
+// and all connected background workspaces: the app badge count the Dock, the
+// Windows taskbar overlay and the tray icon show (core app_badge.go).
+func (a *App) desktopUnreads() core.DesktopUnreads {
+	du := a.foregroundDesktopUnreads()
+	skip := ""
+	if a.data != nil && a.data.core != nil {
+		skip = WorkspaceKey(a.data.core)
+	}
+	if skip == "" {
+		skip = a.currentWorkspaceID()
+	}
+	bgMentions, bgUnread := a.backgroundUnreadTotals(skip)
+	du.Count += bgMentions
+	if bgUnread {
+		du.HasUnreads = true
+	}
+	return du
 }
 
 // pageIcon is a page's Recent places icon.

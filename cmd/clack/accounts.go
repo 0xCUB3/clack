@@ -87,8 +87,9 @@ type accountHub struct {
 	mu      sync.Mutex // guards the fields below and every save of the live account
 	live    *slack.Client
 	acct    workspaceRef
-	gen     uint64       // bumps whenever the live account changes or ends
-	pool    *accountPool // nil until newAccountPool; guarded by mu
+	gen      uint64            // bumps whenever the live account changes or ends
+	pool     *accountPool      // nil until newAccountPool; guarded by mu
+	onRotate func(slack.Creds) // optional: notified off mu after a live rotation saves
 
 	// step, set by tests, runs between the steps of a sign-out. An error
 	// there stops it where a crash would.
@@ -172,19 +173,26 @@ func (h *accountHub) flush() {
 func (h *accountHub) persist(c *slack.Client) func(slack.Creds) error {
 	return func(nc slack.Creds) error {
 		h.mu.Lock()
-		defer h.mu.Unlock()
 		if h.live != c || workspaces.Key(nc) != h.acct.key {
+			h.mu.Unlock()
 			return nil
 		}
 		// A rotation is kept even when the saved set refuses it: the
 		// cookie in creds.json is the one Slack now accepts.
 		if err := slack.WriteCreds(h.credsPath, nc); err != nil {
+			h.mu.Unlock()
 			return err
 		}
+		var err error
 		if h.ws != nil {
-			return h.ws.Upsert(nc, h.acct.name)
+			err = h.ws.Upsert(nc, h.acct.name)
 		}
-		return nil
+		cb := h.onRotate
+		h.mu.Unlock()
+		if cb != nil {
+			cb(nc)
+		}
+		return err
 	}
 }
 
@@ -716,6 +724,7 @@ type accountPool struct {
 	entries      map[string]*pooledSession // guarded by h.mu
 	closed       bool                      // guarded by h.mu; Teardown sets it
 	drainTimeout time.Duration             // Teardown's bound on answers in flight
+	onRotate     func(slack.Creds)         // optional: notified off h.mu after a pooled rotation saves
 	bg           sync.WaitGroup            // cores being released off the lock
 }
 
@@ -740,23 +749,31 @@ func (p *accountPool) persistFn(e *pooledSession) func(slack.Creds) error {
 	return func(nc slack.Creds) error {
 		h := p.h
 		h.mu.Lock()
-		defer h.mu.Unlock()
 		if p.entries[e.key] != e || workspaces.Key(nc) != e.key || h.acct.key == e.key {
+			h.mu.Unlock()
 			return nil
 		}
 		rec, err := readSignOut(h.pendingPath)
 		if err != nil {
 			e.saveErr = err
+			h.mu.Unlock()
 			return err
 		}
 		if rec.Key == e.key || !h.has(e.key) {
+			h.mu.Unlock()
 			return nil
 		}
 		if err := h.ws.Upsert(nc, e.name); err != nil {
 			e.saveErr = err
+			h.mu.Unlock()
 			return err
 		}
 		e.saveErr = nil
+		cb := p.onRotate
+		h.mu.Unlock()
+		if cb != nil {
+			cb(nc)
+		}
 		return nil
 	}
 }
@@ -814,6 +831,16 @@ func (p *accountPool) Has(key string) bool {
 	p.h.mu.Lock()
 	defer p.h.mu.Unlock()
 	return p.entries[key] != nil
+}
+
+// Core returns the pooled core for key, or nil if key is not pooled.
+func (p *accountPool) Core(key string) *core.App {
+	p.h.mu.Lock()
+	defer p.h.mu.Unlock()
+	if e := p.entries[key]; e != nil {
+		return e.s.svc
+	}
+	return nil
 }
 
 // Keys lists the background accounts' keys, sorted.

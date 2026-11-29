@@ -65,7 +65,9 @@ func TestAccountSwitchDropsOldWorkspaceRoute(t *testing.T) {
 	// login.go and Attach start a window's backend.
 	a.opts.SwitchAccount = func(c slack.Creds) {
 		a.Post(func() {
-			a.Attach(core.New(slack.New(c), store.New(cacheNew)), cacheNew)
+			nc := core.New(slack.New(c), store.New(cacheNew))
+			t.Cleanup(func() { _ = nc.Close() })
+			a.Attach(nc, cacheNew)
 			if a.data != nil {
 				a.data.start(a)
 			}

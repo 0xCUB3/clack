@@ -131,7 +131,7 @@ func (n *BGNotifier) threadRun(ev core.Event, resolved bool) {
 	} else {
 		t.ID = shellNoteID(team, at)
 	}
-	n.deliver(t)
+	n.deliverDedup(t, e.Channel, at, true)
 }
 
 // savedRun is savedDue for the background.
@@ -159,7 +159,7 @@ func (n *BGNotifier) savedRun(ev core.Event) {
 	key := core.SavedItemID(it)
 	t := BGToast{
 		Account: n.key, Title: nsGrowl.T("Reminder due"), Body: b.savedBody(it), Team: team, Workspace: ws,
-		Activation: BGActivation{Account: n.key, Team: team, TS: it.TS},
+		Activation: BGActivation{Account: n.key, Team: team, TS: it.TS, SavedKey: key},
 	}
 	if it.ItemType == "message" {
 		t.Activation.Channel = it.Channel
@@ -182,25 +182,43 @@ func (n *BGNotifier) savedRun(ev core.Event) {
 			cancel()
 			n.post(func() {
 				t.Body = title
-				n.deliver(t)
+				n.deliverDedup(t, "saved", key, false)
 			})
 		}()
 		return
 	}
-	n.deliver(t)
+	n.deliverDedup(t, "saved", key, false)
 }
 
-// deliver hands one decided toast to the sink: the gate (checked again here,
-// so a switch turned off mid-decision wins), the activation registry, then the
-// sink. A closed session delivers nothing.
-func (n *BGNotifier) deliver(t BGToast) {
+// deliverDedup hands one decided toast to the sink after applying the gate and
+// cross-workspace dedup ledger. A closed session or off gate delivers nothing;
+// a sink failure releases the ledger claim so another attempt isn't blocked.
+// Returns false only when the ledger suppressed a duplicate.
+func (n *BGNotifier) deliverDedup(t BGToast, dedupCh, dedupTS string, useTeams bool) bool {
 	if n.b.ctx.Err() != nil || !n.gate() {
-		return
+		return true
+	}
+	var acct WorkspaceAccount
+	claimed := false
+	if n.ledger != nil {
+		acct = WorkspaceAccountFor(n.b.core)
+		var chTeams ChannelTeams
+		if useTeams {
+			chTeams = channelTeamsFor(n.b.core, dedupCh)
+		}
+		if !n.ledger.Admit(Candidate{Account: acct, Eligible: true}, nil, chTeams, dedupCh, dedupTS) {
+			return false
+		}
+		claimed = true
 	}
 	n.routes.remember(t)
 	if err := n.sink.Show(t); err != nil {
+		if claimed {
+			n.ledger.Release(acct, dedupCh, dedupTS)
+		}
 		log.Printf("notify: background toast not shown: %v", err)
 	}
+	return true
 }
 
 // soundFile is the sound a toast of this account plays: "" for mute_sounds,

@@ -62,7 +62,7 @@ func handoffTarget(t *testing.T) slack.Creds {
 func TestSwitchHandoffTakenKeepsLiveCoreRunning(t *testing.T) {
 	a, old, _ := themeOldSession(t)
 	live := a.Core()
-	t.Cleanup(func() { live.Release() })
+	t.Cleanup(func() { _ = live.Close() })
 	cache := t.TempDir()
 	target := handoffTarget(t)
 
@@ -78,7 +78,7 @@ func TestSwitchHandoffTakenKeepsLiveCoreRunning(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if shown != nil {
-			shown.Release()
+			_ = shown.Close()
 		}
 	})
 
@@ -114,16 +114,17 @@ func TestSwitchHandoffTakenKeepsLiveCoreRunning(t *testing.T) {
 }
 
 // A refused handoff changes nothing: the open session stays, its core keeps
-// running, SwitchAccount doesn't run, and the caller's text is the toast.
+// running, SwitchAccount doesn't run, and the toast shows a safe user-facing
+// message rather than raw Go error text.
 func TestSwitchHandoffRefusalKeepsSession(t *testing.T) {
 	a, old, _ := themeOldSession(t)
 	live := a.Core()
-	t.Cleanup(func() { live.Release() })
+	t.Cleanup(func() { _ = live.Close() })
 	var h handoffRecorder
 	var sw switchCounter
 	h.install(a)
 	sw.install(a)
-	h.err = errors.New("Couldn't switch to Acme. Your current workspace is still open.")
+	h.err = errors.New("open /secret/creds.json: permission denied")
 
 	a.switchAccount(handoffTarget(t))
 
@@ -136,8 +137,8 @@ func TestSwitchHandoffRefusalKeepsSession(t *testing.T) {
 	if len(sw.got) != 0 {
 		t.Errorf("SwitchAccount ran after a refused handoff: %+v", sw.got)
 	}
-	if a.toast.text != h.err.Error() {
-		t.Errorf("toast %q, want the refusal text", a.toast.text)
+	if a.toast.text != switchRefusedOpenMsg {
+		t.Errorf("toast %q, want safe refusal %q", a.toast.text, switchRefusedOpenMsg)
 	}
 }
 
@@ -199,7 +200,11 @@ func TestSwitchHandoffOnSignInCardWithoutCore(t *testing.T) {
 	sw.install(a)
 	h.outcome = SwitchOutcome{Taken: true}
 	target := handoffTarget(t)
-	h.attach = func() { a.Attach(core.New(slack.New(target), store.New(cache)), cache) }
+	h.attach = func() {
+		c := core.New(slack.New(target), store.New(cache))
+		t.Cleanup(func() { _ = c.Close() })
+		a.Attach(c, cache)
+	}
 
 	a.switchAccount(target)
 
@@ -224,14 +229,13 @@ func TestSwitchHandoffRefusalOnSignInCard(t *testing.T) {
 	h.install(a)
 	var sw switchCounter
 	sw.install(a)
-	const msg = "Couldn't switch workspaces. Try again."
-	h.err = errors.New(msg)
+	h.err = errors.New("internal store error: /secret/workspaces.json")
 
 	a.switchAccount(handoffTarget(t))
-	waitFor(t, a, "the card error", func() bool { return a.login != nil && a.login.err == msg })
+	waitFor(t, a, "the card error", func() bool { return a.login != nil && a.login.err == switchRefusedSignInMsg })
 
-	if a.login == nil || a.login.err != msg || a.login.switching {
-		t.Errorf("card after refusal: want the error %q and no opening state (card up: %v)", msg, a.login != nil)
+	if a.login == nil || a.login.err != switchRefusedSignInMsg || a.login.switching {
+		t.Errorf("card after refusal: want the safe error %q and no opening state (got %q, card up: %v)", switchRefusedSignInMsg, a.login.err, a.login != nil)
 	}
 }
 
@@ -240,7 +244,7 @@ func TestSwitchHandoffRefusalOnSignInCard(t *testing.T) {
 func TestSwitchHandoffRefusesWhileStarting(t *testing.T) {
 	a, old, _ := themeOldSession(t)
 	live := a.Core()
-	t.Cleanup(func() { live.Release() })
+	t.Cleanup(func() { _ = live.Close() })
 	booted := old.booted
 	old.booted = time.Time{}
 	t.Cleanup(func() { old.booted = booted })
@@ -257,8 +261,8 @@ func TestSwitchHandoffRefusesWhileStarting(t *testing.T) {
 	if a.data != old || len(sw.got) != 0 {
 		t.Error("a switch during startup changed the session")
 	}
-	if a.toast.text != errSwitchBooting.Error() {
-		t.Errorf("toast %q, want the startup refusal", a.toast.text)
+	if a.toast.text != switchBootingMsg {
+		t.Errorf("toast %q, want the startup refusal %q", a.toast.text, switchBootingMsg)
 	}
 }
 

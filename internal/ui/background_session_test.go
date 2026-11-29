@@ -32,7 +32,7 @@ func (r *bgRecorder) install(a *App) {
 func TestDetachForegroundKeepsCoreRunning(t *testing.T) {
 	a, old, _ := themeOldSession(t)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	key := WorkspaceKey(c)
@@ -103,7 +103,7 @@ func TestDetachForegroundRefusesWhileBooting(t *testing.T) {
 	fs, cache, a := fakeWorkspaceApp(t)
 	a.Attach(core.New(slack.New(fs.Creds()), store.New(cache)), cache) // not started: Boot hasn't run
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	_, err := a.DetachForeground(WorkspaceKey(c))
@@ -139,7 +139,7 @@ func TestBackgroundRegistry(t *testing.T) {
 	bgCreds := fsBg.Creds() // a different workspace and viewer than the open one
 	bgCreds.Team, bgCreds.UserID = "T-BG", "U-BG"
 	bg := core.New(slack.New(bgCreds), store.New(t.TempDir()))
-	t.Cleanup(func() { bg.Release() })
+	t.Cleanup(func() { _ = bg.Close() })
 	key := WorkspaceKey(bg)
 
 	if err := a.AttachBackground("wrong", bg); !errors.Is(err, errBgKeyMismatch) {
@@ -178,7 +178,7 @@ func TestBackgroundRegistry(t *testing.T) {
 func TestDetachedWorkspaceReattachesUnderSameKey(t *testing.T) {
 	a, _, _ := themeOldSession(t)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	a.SetDetachHandler(func(string, *core.App) error { return nil })
 	key := WorkspaceKey(c)
 
@@ -209,7 +209,7 @@ func TestWorkspaceKeyMatchesWorkspacesKey(t *testing.T) {
 	}
 	for _, tc := range cases {
 		c := core.New(slack.New(tc.creds), store.New(t.TempDir()))
-		t.Cleanup(func() { c.Release() })
+		t.Cleanup(func() { _ = c.Close() })
 		if got := WorkspaceKey(c); got != tc.want {
 			t.Errorf("%s: key %q, want %q", tc.name, got, tc.want)
 		}
@@ -230,7 +230,7 @@ func TestBackgroundRegistryKeepsGridAndDuplicateUsersApart(t *testing.T) {
 	var keys []string
 	for _, cr := range creds {
 		c := core.New(slack.New(cr), store.New(t.TempDir()))
-		t.Cleanup(func() { c.Release() })
+		t.Cleanup(func() { _ = c.Close() })
 		k := WorkspaceKey(c)
 		if err := a.AttachBackground(k, c); err != nil {
 			t.Fatalf("AttachBackground(%s): %v", k, err)
@@ -263,7 +263,7 @@ func TestDetachForegroundRefusesWhileTautStarts(t *testing.T) {
 func TestDetachForegroundClearsGlobalsAndRoute(t *testing.T) {
 	a, old, _ := themeOldSession(t)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	a.router.Push(Route("c/" + wsOldChannel))
@@ -324,7 +324,7 @@ func TestDetachForegroundShowsOpeningState(t *testing.T) {
 func TestDetachForegroundStopsOpenFilesSaver(t *testing.T) {
 	a, _, _ := themeOldSession(t)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	team := c.C.Creds.Team
@@ -351,7 +351,7 @@ func TestQueuedDetachRunsAfterBoot(t *testing.T) {
 	a.Attach(core.New(slack.New(fs.Creds()), store.New(cache)), cache) // not started yet
 	b := a.data
 	c := b.core
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	key := WorkspaceKey(c)
@@ -382,7 +382,7 @@ func TestQueuedDetachFailsWhenSessionEnds(t *testing.T) {
 	fs, cache, a := fakeWorkspaceApp(t)
 	a.Attach(core.New(slack.New(fs.Creds()), store.New(cache)), cache)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 
@@ -404,7 +404,7 @@ func TestQueuedDetachRefusesSecond(t *testing.T) {
 	fs, cache, a := fakeWorkspaceApp(t)
 	a.Attach(core.New(slack.New(fs.Creds()), store.New(cache)), cache)
 	c := a.Core()
-	t.Cleanup(func() { c.Release() })
+	t.Cleanup(func() { _ = c.Close() })
 	var r bgRecorder
 	r.install(a)
 	key := WorkspaceKey(c)

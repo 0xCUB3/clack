@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strconv"
 	"time"
 
 	"gioui.org/widget"
@@ -104,6 +105,7 @@ func (a *App) SwitchWorkspace(c slack.Creds) {
 // "Opening…", msg also replaces that line until the user acts.
 func (a *App) SwitchWorkspaceFailed(msg string) {
 	a.Post(func() {
+		a.bgs.pendingNav = nil
 		if l := a.login; l != nil && l.switching {
 			l.switching, l.switchName, l.switchAt = false, "", time.Time{}
 			l.err = msg
@@ -205,16 +207,34 @@ func (a *App) workspaceRowsFor(cur string) []popups.MenuItem {
 	if a.ws.list != nil {
 		rows = append(rows, popups.MenuItem{Header: "Workspaces"})
 		for _, w := range a.ws.list() {
+			right := ""
+			if w.ID != cur {
+				if s, ok := a.backgroundUnread(w.ID); ok {
+					switch {
+					case s.Desktop.Count > 99:
+						right = "99+"
+					case s.Desktop.Count > 0:
+						right = strconv.Itoa(s.Desktop.Count)
+					case s.Desktop.HasUnreads || s.HomeUnread || s.DMUnread:
+						right = "•"
+					}
+				}
+			}
 			rows = append(rows, popups.MenuItem{
 				Key:      "workspace-" + w.ID,
 				Label:    w.Name,
+				Right:    right,
 				Radio:    true,
 				Checked:  w.ID == cur,
 				Disabled: a.ws.switchTo == nil,
 				Do:       func() { a.requestSwitch(w.ID) },
 			})
 		}
-		rows = append(rows, popups.MenuItem{Key: "workspaces-note", Note: "Clack signs in to one workspace at a time. Other workspaces don't send notifications until you switch to them."})
+		note := "Clack signs in to one workspace at a time here. Other workspaces don't send notifications until you switch to them."
+		if ok, _ := a.BackgroundNotificationsAvailable(); ok {
+			note = "Other saved workspaces stay connected in the background for notifications and unread badges. Accounts sharing a Slack session or Grid org connect when you switch to them."
+		}
+		rows = append(rows, popups.MenuItem{Key: "workspaces-note", Note: note})
 	}
 	if a.opts.Login != nil {
 		rows = append(rows, popups.MenuItem{Key: "add-workspace", Label: "Add workspace…", Icon: "plus", Do: a.BeginAddWorkspace})

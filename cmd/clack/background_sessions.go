@@ -41,10 +41,20 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/some-du6e/clack/internal/core"
 	"github.com/some-du6e/clack/internal/slack"
 	"github.com/some-du6e/clack/internal/workspaces"
 )
+
+// defaultBGRetryDelays bounds background boot retries after transient errors.
+var defaultBGRetryDelays = []time.Duration{
+	5 * time.Second,
+	15 * time.Second,
+	45 * time.Second,
+	2 * time.Minute,
+}
 
 // bgPool is the part of *accountPool the orchestrator uses.
 type bgPool interface {
@@ -73,6 +83,9 @@ type bgDeps struct {
 	Boot func(ctx context.Context, s session) error
 	// NoRealtime is the -no-realtime setting: when true, no socket opens.
 	NoRealtime bool
+	// RetryDelays optionally overrides the backoff schedule for transient boot
+	// failures (nil uses defaultBGRetryDelays; an empty non-nil slice disables retries).
+	RetryDelays []time.Duration
 }
 
 // Status values for BackgroundStatus.State.
@@ -167,6 +180,43 @@ func (s *socketClaims) claim(owner string, c slack.Creds) (identityConflict, boo
 	return identityConflict{}, true
 }
 
+// replace atomically updates owner's claims to c's current identities (so a
+// rotated d cookie replaces the previous cookie hash without releasing owner's
+// claims in between). If another owner holds any identity of c, nothing changes.
+func (s *socketClaims) replace(owner string, c slack.Creds) (identityConflict, bool) {
+	ids := socketIdentities(c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		if o, ok := s.held[id]; ok && o != owner {
+			kind, _, _ := strings.Cut(id, ":")
+			return identityConflict{Kind: kind, Owner: o}, false
+		}
+	}
+	for id, o := range s.held {
+		if o == owner {
+			delete(s.held, id)
+		}
+	}
+	for _, id := range ids {
+		s.held[id] = owner
+	}
+	return identityConflict{}, true
+}
+
+// holds reports whether owner holds every identity of c.
+func (s *socketClaims) holds(owner string, c slack.Creds) bool {
+	ids := socketIdentities(c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		if s.held[id] != owner {
+			return false
+		}
+	}
+	return true
+}
+
 // release drops every claim of owner.
 func (s *socketClaims) release(owner string) {
 	s.mu.Lock()
@@ -205,11 +255,11 @@ type backgroundSessions struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	mu      sync.Mutex
-	closed  bool
-	liveKey string
-	started map[string]bool
-	status  map[string]*BackgroundStatus
+	mu       sync.Mutex
+	closed   bool
+	liveKey  string
+	inFlight map[string]bool // keys currently starting, booting, or retrying
+	status   map[string]*BackgroundStatus
 }
 
 // newBackgroundSessions checks deps and returns an idle orchestrator.
@@ -240,7 +290,7 @@ func newBackgroundSessions(d bgDeps) (*backgroundSessions, error) {
 	return &backgroundSessions{
 		deps: d, claims: &socketClaims{held: map[string]string{}},
 		ctx: ctx, cancel: cancel,
-		started: map[string]bool{}, status: map[string]*BackgroundStatus{},
+		inFlight: map[string]bool{}, status: map[string]*BackgroundStatus{},
 	}, nil
 }
 
@@ -254,20 +304,47 @@ func (b *backgroundSessions) NoteLive(c slack.Creds) (identityConflict, bool) {
 	b.mu.Lock()
 	b.liveKey = key
 	b.mu.Unlock()
-	return b.claims.claim(key, c)
+	return b.claims.replace(key, c)
+}
+
+// UpdateClaims refreshes the identity claims of an already-live or pooled
+// account after a cookie rotation.
+func (b *backgroundSessions) UpdateClaims(c slack.Creds) (identityConflict, bool) {
+	key := workspaces.Key(c)
+	if key == "" {
+		return identityConflict{}, false
+	}
+	return b.claims.replace(key, c)
+}
+
+// HasClaims reports whether c's account currently holds all of its realtime
+// identity claims.
+func (b *backgroundSessions) HasClaims(c slack.Creds) bool {
+	key := workspaces.Key(c)
+	if key == "" {
+		return false
+	}
+	return b.claims.holds(key, c)
 }
 
 // DropClaims releases the identity claims of key. Call it when the live
 // client of key is retired (sign-out, or a fresh sign-in replacing it).
 // Promote needs no call: the client keeps its key.
 func (b *backgroundSessions) DropClaims(key string) {
+	b.mu.Lock()
+	if b.liveKey == key {
+		b.liveKey = ""
+	}
+	b.mu.Unlock()
 	b.claims.release(key)
 }
 
 // StartSaved starts every saved account that is not live, pooled, blocked,
-// refused or already started, one at a time, in the saved order. It returns
-// once the parks and preparations are done. Boots run in their own goroutines
-// and Close waits for them. It is one-shot and does nothing after Close.
+// refused or already starting/booting, one at a time, in the saved order. It
+// returns once the parks and preparations are done. Boots run in their own
+// goroutines and Close waits for them. Repeated calls are safe (already-pooled
+// or in-flight accounts are never duplicated), while accounts that were
+// previously active, refused, or exhausted retries can start once eligible.
 func (b *backgroundSessions) StartSaved() {
 	b.mu.Lock()
 	if b.closed {
@@ -275,27 +352,45 @@ func (b *backgroundSessions) StartSaved() {
 		return
 	}
 	b.wg.Add(1)
-	live := b.liveKey
 	b.mu.Unlock()
 	defer b.wg.Done()
 	for _, acc := range b.deps.Saved() {
-		b.startOne(acc, live)
+		b.startOne(acc)
 	}
 }
 
+func (b *backgroundSessions) clearInFlight(key string) {
+	b.mu.Lock()
+	delete(b.inFlight, key)
+	b.mu.Unlock()
+}
+
 // startOne runs the steps for one saved account (see the file comment).
-func (b *backgroundSessions) startOne(acc workspaces.Account, liveKey string) {
+func (b *backgroundSessions) startOne(acc workspaces.Account) {
 	c := acc.Creds
 	key := workspaces.Key(c)
 	b.mu.Lock()
-	if b.closed || b.started[key] {
+	if b.closed || b.inFlight[key] {
 		b.mu.Unlock()
 		return
 	}
-	b.started[key] = true
-	st := &BackgroundStatus{Key: key, Name: acc.Name}
-	b.status[key] = st
+	liveKey := b.liveKey
+	st := b.status[key]
+	if st == nil {
+		st = &BackgroundStatus{Key: key, Name: acc.Name}
+		b.status[key] = st
+	} else {
+		st.Name = acc.Name
+	}
+	b.inFlight[key] = true
 	b.mu.Unlock()
+
+	releaseInFlight := true
+	defer func() {
+		if releaseInFlight {
+			b.clearInFlight(key)
+		}
+	}()
 
 	switch {
 	case acc.ID != key:
@@ -305,7 +400,13 @@ func (b *backgroundSessions) startOne(acc workspaces.Account, liveKey string) {
 		b.setState(st, BGSkipped, "it is the active account")
 		return
 	case b.deps.Pool.Has(key):
-		b.setState(st, BGSkipped, "it is already connected in the background")
+		// Preserve BGReady on repeat StartSaved calls for already-connected accounts.
+		b.mu.Lock()
+		alreadyReady := st.State == BGReady
+		b.mu.Unlock()
+		if !alreadyReady {
+			b.setState(st, BGSkipped, "it is already connected in the background")
+		}
 		return
 	case b.deps.Blocked(c):
 		b.setState(st, BGSkipped, "a sign-out for it is pending, or the sign-out record can't be read")
@@ -313,12 +414,17 @@ func (b *backgroundSessions) startOne(acc workspaces.Account, liveKey string) {
 	}
 
 	// Reserve the identities before anything is built: a refused account
-	// makes no call of any kind. The closed check and the claim share one
-	// lock, so once Close has run, no new account can claim and be built.
+	// makes no call of any kind. The closed, liveKey and claim checks share one
+	// lock, so once Close or NoteLive has run, no conflicting account can build.
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		b.setState(st, BGSkipped, "shut down before it started")
+		return
+	}
+	if b.liveKey == key {
+		b.mu.Unlock()
+		b.setState(st, BGSkipped, "it is the active account")
 		return
 	}
 	conflict, ok := b.claims.claim(key, c)
@@ -345,34 +451,141 @@ func (b *backgroundSessions) startOne(acc workspaces.Account, liveKey string) {
 	realtime := !b.deps.NoRealtime
 	b.deps.SetRealtime(s, realtime)
 	b.mu.Lock()
+	st.State = BGBooting
 	st.Realtime = realtime
 	if !realtime {
 		st.Reason = "realtime is off (-no-realtime): polling"
+	} else {
+		st.Reason = ""
 	}
 	b.mu.Unlock()
 
+	releaseInFlight = false
 	b.wg.Add(1)
-	go b.boot(st, key, s)
+	go b.boot(st, key, s, 0)
 }
 
-// boot runs the session's core start. A failed boot drops the pooled client
-// and gives its identities back. The saved account is left as it was.
-func (b *backgroundSessions) boot(st *BackgroundStatus, key string, s session) {
+// retryDelays returns the backoff schedule for transient boot failures.
+func (b *backgroundSessions) retryDelays() []time.Duration {
+	if b.deps.RetryDelays != nil {
+		return b.deps.RetryDelays
+	}
+	return defaultBGRetryDelays
+}
+
+// bootRetryable reports whether a failed boot may be retried after backoff.
+// Shutdown, released cores, and auth failures never retry.
+func (b *backgroundSessions) bootRetryable(s session, err error) bool {
+	if err == nil || b.isClosed() || b.ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, core.ErrReleased) || errors.Is(err, errSignedOut) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if s.svc != nil && s.svc.SignedOut() {
+		return false
+	}
+	if s.c != nil && s.c.SignedOut() {
+		return false
+	}
+	return true
+}
+
+// boot runs the session's core start and retries transient failures with
+// bounded backoff. A failed boot drops the pooled client and gives its
+// identities back immediately; each retry builds and parks a fresh session.
+// The saved account is left as it was.
+func (b *backgroundSessions) boot(st *BackgroundStatus, key string, s session, attempt int) {
 	defer b.wg.Done()
-	err := b.deps.Boot(b.ctx, s)
-	if err == nil {
-		b.setState(st, BGReady, "")
-		return
+	defer b.clearInFlight(key)
+	for {
+		err := b.deps.Boot(b.ctx, s)
+		if err == nil {
+			b.setState(st, BGReady, "")
+			return
+		}
+		reason := "boot failed: " + err.Error()
+		if b.ctx.Err() != nil && errors.Is(err, b.ctx.Err()) {
+			reason = "stopped by shutdown"
+		}
+		if derr := b.deps.Pool.Drop(key); derr != nil {
+			reason += "; saving its last changes failed: " + derr.Error()
+		}
+		b.claims.release(key)
+		b.setState(st, BGFailed, reason)
+
+		delays := b.retryDelays()
+		if attempt >= len(delays) || !b.bootRetryable(s, err) {
+			return
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-b.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		attempt++
+		next, ok := b.prepareRetry(st, key)
+		if !ok {
+			return
+		}
+		s = next
 	}
-	reason := "boot failed: " + err.Error()
-	if b.ctx.Err() != nil && errors.Is(err, b.ctx.Err()) {
-		reason = "stopped by shutdown"
+}
+
+// prepareRetry re-checks eligibility, claims identities, builds, parks, and
+// prepares a fresh session for key before the next boot attempt.
+func (b *backgroundSessions) prepareRetry(st *BackgroundStatus, key string) (session, bool) {
+	if b.isClosed() || b.ctx.Err() != nil {
+		return session{}, false
 	}
-	if derr := b.deps.Pool.Drop(key); derr != nil {
-		reason += "; saving its last changes failed: " + derr.Error()
+	acc, found := resolveAccount(b.deps.Saved(), key)
+	if !found {
+		return session{}, false
 	}
-	b.claims.release(key)
-	b.setState(st, BGFailed, reason)
+	c := acc.Creds
+	b.mu.Lock()
+	closed, liveKey := b.closed, b.liveKey
+	b.mu.Unlock()
+	switch {
+	case closed, key == liveKey, b.deps.Pool.Has(key), b.deps.Blocked(c):
+		return session{}, false
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return session{}, false
+	}
+	conflict, ok := b.claims.claim(key, c)
+	b.mu.Unlock()
+	if !ok {
+		b.setState(st, BGSwitch, conflict.reason())
+		return session{}, false
+	}
+	s := b.deps.Build(c)
+	if err := b.deps.Pool.Park(s, false); err != nil {
+		b.claims.release(key)
+		b.setState(st, BGFailed, "couldn't keep it in the background: "+err.Error())
+		return session{}, false
+	}
+	if b.isClosed() {
+		return session{}, false
+	}
+	b.deps.Prepare(s)
+	b.deps.Activate(s)
+	realtime := !b.deps.NoRealtime
+	b.deps.SetRealtime(s, realtime)
+	b.mu.Lock()
+	st.State = BGBooting
+	st.Realtime = realtime
+	if !realtime {
+		st.Reason = "realtime is off (-no-realtime): polling"
+	} else {
+		st.Reason = ""
+	}
+	b.mu.Unlock()
+	return s, true
 }
 
 // setState sets an outcome under the lock. Skips, refusals and failures are

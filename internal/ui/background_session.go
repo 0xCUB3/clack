@@ -3,8 +3,13 @@ package ui
 import (
 	"errors"
 	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/some-du6e/clack/internal/core"
+	"github.com/some-du6e/clack/internal/slick"
+	"github.com/some-du6e/clack/internal/taut"
 	"github.com/some-du6e/clack/internal/ui/blockkit"
 	"github.com/some-du6e/clack/internal/ui/composer"
 	"github.com/some-du6e/clack/internal/ui/messages"
@@ -54,13 +59,305 @@ type BackgroundEvent struct {
 
 // bgSessions is the App's background registry and its opt-in callbacks.
 type bgSessions struct {
-	cores   map[string]*core.App
-	detach  func(key string, c *core.App) error
-	handoff SwitchHandoff
-	events  func(BackgroundEvent)
+	cores     map[string]*core.App
+	detach    func(key string, c *core.App) error
+	handoff   SwitchHandoff
+	rtAllow   func(*core.App) bool
+	hasParked func(key string) bool // reports whether key is parked alive in the caller's pool
+	events    func(BackgroundEvent)
 	// waiting is the one detach queued until the open workspace has started
 	// (DetachForegroundWhenReady); nil when none is queued.
 	waiting *bgWait
+
+	notifyMu      sync.Mutex // guards lazy initialization of App.notify
+	notifyAllowed atomic.Bool
+
+	pluginMu    sync.RWMutex
+	pluginTaut  *taut.Taut
+	pluginSlick *slick.Slick
+	pluginState bgPluginState
+
+	ledgerMu sync.Mutex
+	ledger   *Ledger
+
+	unreadMu sync.Mutex
+	unreads  map[string]core.UnreadSummary // background account key -> latest unread summary
+
+	pendingNav *pendingBGNav // click target waiting for switch/boot/attach
+}
+
+// SetBackgroundAccountCheck registers a predicate reporting whether account key
+// is currently parked alive in the background pool, so clicking an older
+// foreground-issued toast for that parked account can route back to it safely.
+func (a *App) SetBackgroundAccountCheck(f func(key string) bool) {
+	a.bgs.hasParked = f
+}
+
+// bgPluginState tracks whether the foreground workspace's notification/privacy
+// plugin state is known and settled. Detach and startup transitions fail closed
+// so a background toast can never slip past StreamerMode or a Slick filter
+// while workspaces are switching or plugins are initializing.
+type bgPluginState uint8
+
+const (
+	bgPluginsNone     bgPluginState = iota // before any foreground session has started plugins
+	bgPluginsPending                       // foreground session is starting or loading enabled plugins (fail closed)
+	bgPluginsDetached                      // foreground detached or switching; next session's filters unknown (fail closed)
+	bgPluginsReady                         // active foreground session's enabled plugins have finished starting
+)
+
+func (a *App) setBGPluginPending() {
+	a.bgs.pluginMu.Lock()
+	a.bgs.pluginTaut = nil
+	a.bgs.pluginSlick = nil
+	a.bgs.pluginState = bgPluginsPending
+	a.bgs.pluginMu.Unlock()
+}
+
+func (a *App) setBGPluginDetached() {
+	a.bgs.pluginMu.Lock()
+	a.bgs.pluginTaut = nil
+	a.bgs.pluginSlick = nil
+	a.bgs.pluginState = bgPluginsDetached
+	a.bgs.pluginMu.Unlock()
+}
+
+func (a *App) setBGPluginReady(t *taut.Taut, s *slick.Slick) {
+	a.bgs.pluginMu.Lock()
+	a.bgs.pluginTaut = t
+	a.bgs.pluginSlick = s
+	a.bgs.pluginState = bgPluginsReady
+	a.bgs.pluginMu.Unlock()
+}
+
+// bgNotificationFiltersBlocked reports whether active, starting, or switching
+// foreground notification/privacy plugin state requires suppressing background
+// OS toasts rather than bypassing user privacy filters or leaking another
+// workspace's text into the foreground plugin runtime. Safe from any goroutine.
+func (a *App) bgNotificationFiltersBlocked() (bool, string) {
+	if a == nil {
+		return true, "no app"
+	}
+	a.bgs.pluginMu.RLock()
+	t, s, st := a.bgs.pluginTaut, a.bgs.pluginSlick, a.bgs.pluginState
+	a.bgs.pluginMu.RUnlock()
+	switch st {
+	case bgPluginsPending:
+		return true, "foreground plugins are still starting"
+	case bgPluginsDetached:
+		return true, "workspace is switching; privacy plugins have not settled"
+	}
+	if s.HasNotificationFilters() {
+		return true, "active Slick notification filter"
+	}
+	if t != nil && t.ThunkPatched("showNotification") {
+		return true, "active Taut showNotification plugin"
+	}
+	return false, ""
+}
+
+// SetBackgroundUnread records the latest unread summary for a background
+// workspace and refreshes the Dock badge, taskbar overlay, tray icon, and
+// workspace switcher. Safe from any goroutine.
+func (a *App) SetBackgroundUnread(account string, s core.UnreadSummary) {
+	if account == "" {
+		return
+	}
+	a.bgs.unreadMu.Lock()
+	if a.bgs.unreads == nil {
+		a.bgs.unreads = map[string]core.UnreadSummary{}
+	}
+	prev, existed := a.bgs.unreads[account]
+	a.bgs.unreads[account] = s
+	a.bgs.unreadMu.Unlock()
+	if existed && prev.Desktop == s.Desktop && prev.HomeUnread == s.HomeUnread && prev.DMUnread == s.DMUnread {
+		return
+	}
+	a.Post(func() {
+		a.updateDock()
+		a.Invalidate()
+	})
+}
+
+// ClearBackgroundUnread removes a background workspace's unread summary (on
+// promotion to foreground, sign-out, auth failure, or shutdown) and refreshes
+// the desktop badges. Safe from any goroutine.
+func (a *App) ClearBackgroundUnread(account string) {
+	if account == "" {
+		return
+	}
+	a.bgs.unreadMu.Lock()
+	_, existed := a.bgs.unreads[account]
+	delete(a.bgs.unreads, account)
+	a.bgs.unreadMu.Unlock()
+	if !existed {
+		return
+	}
+	a.Post(func() {
+		a.updateDock()
+		a.Invalidate()
+	})
+}
+
+// backgroundUnread returns the cached unread summary for account, if any.
+func (a *App) backgroundUnread(account string) (core.UnreadSummary, bool) {
+	a.bgs.unreadMu.Lock()
+	defer a.bgs.unreadMu.Unlock()
+	s, ok := a.bgs.unreads[account]
+	return s, ok
+}
+
+// backgroundUnreadTotals aggregates mentions and unread presence across all
+// background workspaces, excluding skipKey (the active foreground workspace).
+func (a *App) backgroundUnreadTotals(skipKey string) (mentions int, hasUnreads bool) {
+	a.bgs.unreadMu.Lock()
+	defer a.bgs.unreadMu.Unlock()
+	for k, s := range a.bgs.unreads {
+		if k == skipKey {
+			continue
+		}
+		mentions += s.Desktop.Count
+		if s.Desktop.HasUnreads || s.HomeUnread || s.DMUnread {
+			hasUnreads = true
+		}
+	}
+	return mentions, hasUnreads
+}
+
+// pendingBGNav holds a background notification click target until the target
+// workspace attaches and applies its snapshot. waitingSwitch is true when the
+// click arrived while the current foreground workspace was still booting, so
+// the switch itself waits until the foreground finishes starting.
+type pendingBGNav struct {
+	act           BGActivation
+	at            time.Time
+	waitingSwitch bool
+}
+
+const pendingBGNavTTL = 30 * time.Second
+
+// syncNotifyGate updates the atomic notification gate read by background
+// monitors. Call on the UI goroutine whenever prefs.Notifications changes.
+func (a *App) syncNotifyGate() {
+	a.bgs.notifyAllowed.Store(a.noteGate())
+}
+
+// BackgroundNotifyGate returns a concurrency-safe gate reflecting the device's
+// Notifications setting and non-inert state.
+func (a *App) BackgroundNotifyGate() func() bool {
+	return a.bgs.notifyAllowed.Load
+}
+
+// OpenBackgroundNotification brings Clack forward and opens act's target:
+// immediately if act.Account is already the open workspace, queued if the
+// current workspace is still booting, or after switching to act.Account via
+// the workspace switch handler. Safe from any goroutine.
+func (a *App) OpenBackgroundNotification(act BGActivation) {
+	if act.Account == "" {
+		return
+	}
+	a.Post(func() {
+		if a.winLive.Load() != nil {
+			a.Raise()
+		}
+		if a.isOpenAccount(act.Account) {
+			a.bgs.pendingNav = nil
+			a.openBGActivation(act)
+			return
+		}
+		if a.data != nil && a.data.starting() {
+			a.bgs.pendingNav = &pendingBGNav{act: act, at: time.Now(), waitingSwitch: true}
+			return
+		}
+		a.bgs.pendingNav = &pendingBGNav{act: act, at: time.Now()}
+		a.requestSwitch(act.Account)
+	})
+}
+
+// runQueuedBGSwitch starts a background notification switch that was queued
+// while b was still starting. Call on the UI goroutine whenever b's starting
+// conditions clear (booted, installTaut, startDeferredTaut).
+func (a *App) runQueuedBGSwitch(b *backend) {
+	if a.data != b || b == nil || b.starting() {
+		return
+	}
+	p := a.bgs.pendingNav
+	if p == nil || !p.waitingSwitch {
+		return
+	}
+	if time.Since(p.at) > pendingBGNavTTL {
+		a.bgs.pendingNav = nil
+		return
+	}
+	p.waitingSwitch = false
+	if a.isOpenAccount(p.act.Account) {
+		a.bgs.pendingNav = nil
+		a.openBGActivation(p.act)
+		return
+	}
+	a.requestSwitch(p.act.Account)
+}
+
+func (a *App) isOpenAccount(account string) bool {
+	if account == "" {
+		return false
+	}
+	if a.data != nil && a.data.core != nil && WorkspaceKey(a.data.core) == account {
+		return true
+	}
+	return a.currentWorkspaceID() == account
+}
+
+func (a *App) consumePendingBGNav(b *backend) bool {
+	p := a.bgs.pendingNav
+	if p == nil || p.waitingSwitch || b == nil || b.core == nil {
+		return false
+	}
+	if time.Since(p.at) > pendingBGNavTTL {
+		a.bgs.pendingNav = nil
+		return false
+	}
+	if WorkspaceKey(b.core) != p.act.Account && a.currentWorkspaceID() != p.act.Account {
+		return false
+	}
+	a.bgs.pendingNav = nil
+	a.openBGActivation(p.act)
+	return true
+}
+
+func (a *App) openBGActivation(act BGActivation) {
+	if act.SavedKey != "" {
+		if sch, sts, ok := core.ParseSavedItemID(act.SavedKey); ok {
+			a.openSavedForLater(sch, sts, act.ThreadTS)
+			return
+		}
+	}
+	if act.Channel == "" {
+		return
+	}
+	a.withVia("a background notification's click", func() {
+		a.notificationClicked(act.Channel, act.TS, act.ThreadTS, "")
+	})
+}
+
+// NotificationLedger returns the App's shared cross-workspace notification
+// dedup ledger, initializing it on first use. Safe from any goroutine.
+func (a *App) NotificationLedger() *Ledger {
+	a.bgs.ledgerMu.Lock()
+	defer a.bgs.ledgerMu.Unlock()
+	if a.bgs.ledger == nil {
+		a.bgs.ledger = NewLedger(LedgerLimit)
+	}
+	return a.bgs.ledger
+}
+
+// PurgeNotificationAccount removes all notification dedup entries claimed by
+// core c's account (used when an account signs out). Safe from any goroutine.
+func (a *App) PurgeNotificationAccount(c *core.App) int {
+	if c == nil {
+		return 0
+	}
+	return a.NotificationLedger().PurgeAccount(WorkspaceAccountFor(c))
 }
 
 // bgWait is a queued detach and where its result goes.
@@ -115,6 +412,13 @@ type SwitchOutcome struct {
 // switch stops the open session and calls SwitchAccount as before.
 func (a *App) SetSwitchHandoff(f SwitchHandoff) {
 	a.bgs.handoff = f
+}
+
+// SetRealtimeAllowed sets an optional gate checked before the foreground
+// backend enables Slack's realtime websocket (for example, to enforce
+// background identity claims when attaching or promoting a session).
+func (a *App) SetRealtimeAllowed(f func(*core.App) bool) {
+	a.bgs.rtAllow = f
 }
 
 // SetDetachHandler sets the caller's decision point for DetachForeground. It

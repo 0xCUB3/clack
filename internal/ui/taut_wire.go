@@ -88,6 +88,7 @@ func (b *backend) startTautAsync(a *App) {
 		return // inert: the preview renderer never runs plugins (intro_preview_child.go)
 	}
 	b.tautStarting = true
+	a.setBGPluginPending()
 	team := b.teamID
 	if team == "" { // a cold start: boot hasn't answered yet
 		team = b.core.C.Creds.Team
@@ -105,6 +106,11 @@ func (b *backend) startTautAsync(a *App) {
 				<-s.StartDone()
 			}
 			b.pluginsOnce.Do(func() { close(b.pluginsReady) })
+			a.Post(func() {
+				if a.data == b && b.ctx != nil && b.ctx.Err() == nil && !b.tautStarting {
+					a.setBGPluginReady(b.taut, b.slick)
+				}
+			})
 		}()
 		a.Post(func() {
 			b.tautStarting = false
@@ -135,6 +141,7 @@ func (b *backend) startTautAsync(a *App) {
 			if deferJS && !b.tautDeferJS {
 				startRuntimes(t, s) // the launch's first real frame came while they were being made
 			}
+			a.runQueuedBGSwitch(b)
 		})
 	}()
 }
@@ -286,12 +293,31 @@ func (b *backend) buildTaut(a *App, dark bool, team, channel string, deferJS boo
 	return t, b.buildSlick(a, t, dark, team, channel, deferJS)
 }
 
+func chanClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 // installTaut hooks the runtimes into the UI (UI goroutine).
 func (b *backend) installTaut(a *App, t *taut.Taut, s *slick.Slick) {
 	if t == nil {
+		if a.data == b {
+			a.setBGPluginReady(nil, nil)
+		}
 		return
 	}
 	b.taut = t
+	b.slick = s
+	if a.data == b && !b.tautDeferJS && chanClosed(t.StartDone()) && (s == nil || chanClosed(s.StartDone())) {
+		a.setBGPluginReady(t, s)
+	}
 	popups.SetTaut(t)   // channel/member menus, search, reactions, delete
 	messages.SetTaut(t) // message list thunks, patched message views
 	composer.SetTaut(t) // composer buttons, send checks/transforms, drafts
@@ -332,6 +358,9 @@ func (b *backend) stopTaut() {
 // detachTaut unhooks the plugin runtime from the UI (UI goroutine).
 func (b *backend) detachTaut() {
 	b.slick = nil
+	if b.app != nil && b.app.data == b {
+		b.app.setBGPluginDetached()
+	}
 	if b.taut != nil {
 		tautClosing.Add(1) // until closeTaut returns: its runtime may still write its secrets
 		b.taut.Detach()    // an Attached post after this binds nothing (its Close comes later)
@@ -419,18 +448,39 @@ func (a *App) handOff(target string) (handled bool, err error) {
 	return true, nil
 }
 
+const (
+	switchRefusedOpenMsg   = "Couldn't switch workspaces. Your current workspace is still open."
+	switchRefusedSignInMsg = "Couldn't switch workspaces. Sign in to continue."
+	switchBootingMsg       = "Your current workspace is still starting. Try switching again once it has loaded."
+)
+
+// switchRefusedMessage maps a switch refusal error to a safe user-facing
+// string so raw Go error text never reaches a toast or the sign-in card.
+func switchRefusedMessage(err error, hasSession bool) string {
+	if errors.Is(err, errSwitchBooting) {
+		return switchBootingMsg
+	}
+	if hasSession {
+		return switchRefusedOpenMsg
+	}
+	return switchRefusedSignInMsg
+}
+
 // refuseSwitch says a switch didn't happen and the open session, if any, is
-// still open. On the sign-in card the card shows the error (SwitchWorkspaceFailed);
-// with a session open, the card that was opening goes and the error is a toast.
+// still open. The raw error detail is logged; the UI shows only a safe
+// user-facing message (TestNoErrorTextInToasts).
 func (a *App) refuseSwitch(err error) {
+	a.bgs.pendingNav = nil
+	log.Printf("ui: workspace switch refused: %v", err)
+	msg := switchRefusedMessage(err, a.data != nil)
 	if a.data == nil {
-		a.SwitchWorkspaceFailed(err.Error())
+		a.SwitchWorkspaceFailed(msg)
 		return
 	}
 	if l := a.login; l != nil && l.switching {
 		a.login = nil
 	}
-	a.Toast(err.Error())
+	a.Toast(msg)
 	a.Invalidate()
 }
 

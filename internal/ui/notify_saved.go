@@ -85,6 +85,13 @@ func (b *backend) savedDue(a *App, ev core.Event) {
 			return
 		}
 	}
+	acct := WorkspaceAccountFor(b.core)
+	ledger := a.NotificationLedger()
+	savedKey := core.SavedItemID(it)
+	if !ledger.Admit(Candidate{Account: acct, Eligible: true}, nil, ChannelTeams{}, "saved", savedKey) {
+		savedDecided(it, noteSkipShown)
+		return
+	}
 	savedDecided(it, noteShow)
 	note := a.savedNote(it)
 	if id := b.savedFileID(it); id != "" {
@@ -95,11 +102,17 @@ func (b *backend) savedDue(a *App, ev core.Event) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			title, _ := c.FileTitle(ctx, id)
 			cancel()
-			a.Post(func() { a.notifyShow(nsGrowl.T("Reminder due"), title, note) })
+			a.Post(func() {
+				if !a.notifyShow(nsGrowl.T("Reminder due"), title, note) {
+					ledger.Release(acct, "saved", savedKey)
+				}
+			})
 		}()
 		return
 	}
-	a.notifyShow(nsGrowl.T("Reminder due"), b.savedBody(it), note)
+	if !a.notifyShow(nsGrowl.T("Reminder due"), b.savedBody(it), note) {
+		ledger.Release(acct, "saved", savedKey)
+	}
 }
 
 // savedFileID is the file whose title is the reminder's content

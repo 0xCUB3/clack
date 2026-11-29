@@ -123,6 +123,7 @@ func bgSecondAccount(t *testing.T, prefs, team string) *core.App {
 	t.Cleanup(func() { fs.Close() })
 	fs.SetPrefs(map[string]any{"all_notifications_prefs": prefs})
 	c := core.New(slack.New(fs.Creds()), store.New(t.TempDir()))
+	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err := c.RefreshPrefs(ctx); err != nil {
@@ -581,6 +582,7 @@ func TestBGRoutesEvictOldest(t *testing.T) {
 // an error, so a missing piece never shows a notification.
 func TestBGNotifierRefusesIncompleteSessions(t *testing.T) {
 	c := core.New(slack.New(slack.Creds{}), store.New(t.TempDir()))
+	t.Cleanup(func() { _ = c.Close() })
 	on := bgGateOn()
 	cases := map[string]struct {
 		s    BGSession

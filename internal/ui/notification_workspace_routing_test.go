@@ -98,7 +98,9 @@ func (w *wsRouteAcct) newCore(t *testing.T) *core.App {
 	if w.id.Enterprise == "" {
 		creds.EnterpriseID, creds.EnterpriseToken, creds.EnterpriseURL = "", "", ""
 	}
-	return core.New(slack.New(creds), store.New(w.cache))
+	c := core.New(slack.New(creds), store.New(w.cache))
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
 // wsRouteOpen makes acct the open account, as a switch does: Attach replaces
