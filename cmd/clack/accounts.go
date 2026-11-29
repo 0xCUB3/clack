@@ -636,15 +636,155 @@ func removeFile(path string) error {
 	return nil
 }
 
-// workspaceName is an account's name in the switcher: its Slack subdomain
-// ("hackclub" for hackclub.slack.com), else its team or org id.
+// workspaceName is an account's name in the switcher: its Slack org or
+// workspace subdomain ("mit" for mit.enterprise.slack.com, "hackclub" for
+// hackclub.slack.com), else its org or team id.
 func workspaceName(c slack.Creds) string {
-	if u, err := url.Parse(c.TeamURL); err == nil {
-		if host, _, ok := strings.Cut(u.Hostname(), "."); ok && host != "" {
-			return host
+	for _, raw := range []string{c.EnterpriseURL, c.TeamURL} {
+		if u, err := url.Parse(raw); err == nil {
+			if host, _, ok := strings.Cut(u.Hostname(), "."); ok && host != "" {
+				return host
+			}
 		}
 	}
-	return firstNonEmpty(c.Team, c.EnterpriseID, "Slack")
+	return firstNonEmpty(c.EnterpriseID, c.Team, "Slack")
+}
+
+// workspaceDomain is an account's Slack host for the switcher subtitle
+// ("mercor.enterprise.slack.com", "mit.slack.com"), preferring the Enterprise
+// Grid host when present.
+func workspaceDomain(c slack.Creds) string {
+	for _, raw := range []string{c.EnterpriseURL, c.TeamURL} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "https://" + raw
+		}
+		if u, err := url.Parse(raw); err == nil {
+			if host := strings.ToLower(strings.TrimSpace(u.Hostname())); host != "" {
+				return host
+			}
+		}
+	}
+	return ""
+}
+
+// workspaceMeta caches display name and icon URL for saved accounts so the
+// workspace switcher shows real Slack names/icons without re-reading disk on
+// every frame or shortcut press. Live and pooled cores override cached values.
+type workspaceMeta struct {
+	mu    sync.Mutex
+	croot string
+	disk  map[string]wsDiskMeta
+}
+
+type wsDiskMeta struct {
+	name, domain, icon string
+}
+
+func newWorkspaceMeta(croot string) *workspaceMeta {
+	return &workspaceMeta{croot: croot, disk: map[string]wsDiskMeta{}}
+}
+
+func (m *workspaceMeta) resolve(acc workspaces.Account, live, pooled *core.App) (name, domain, icon string) {
+	name = acc.Name
+	domain = workspaceDomain(acc.Creds)
+	applyCore := func(c *core.App) {
+		if c == nil || c.S == nil {
+			return
+		}
+		c.S.RLock()
+		tn, ti, td := c.S.TeamName, c.S.TeamIcon, c.S.TeamDomain
+		c.S.RUnlock()
+		if tn != "" {
+			name = tn
+		}
+		if ti != "" {
+			icon = ti
+		}
+		if domain == "" && td != "" {
+			if acc.Creds.EnterpriseID != "" {
+				domain = td + ".enterprise.slack.com"
+			} else {
+				domain = td + ".slack.com"
+			}
+		}
+	}
+	if live != nil {
+		applyCore(live)
+	} else if pooled != nil {
+		applyCore(pooled)
+	}
+	if m != nil && (icon == "" || name == "" || name == acc.Name) {
+		dm := m.fromDisk(acc)
+		if (name == "" || name == acc.Name) && dm.name != "" {
+			name = dm.name
+		}
+		if icon == "" && dm.icon != "" {
+			icon = dm.icon
+		}
+		if domain == "" && dm.domain != "" {
+			domain = dm.domain
+		}
+	}
+	if m != nil && (name != "" || icon != "" || domain != "") {
+		m.mu.Lock()
+		prev := m.disk[acc.ID]
+		if name != "" && name != acc.Name {
+			prev.name = name
+		}
+		if icon != "" {
+			prev.icon = icon
+		}
+		if domain != "" {
+			prev.domain = domain
+		}
+		m.disk[acc.ID] = prev
+		m.mu.Unlock()
+	}
+	return name, domain, icon
+}
+
+func (m *workspaceMeta) fromDisk(acc workspaces.Account) wsDiskMeta {
+	m.mu.Lock()
+	if dm, ok := m.disk[acc.ID]; ok {
+		m.mu.Unlock()
+		return dm
+	}
+	m.mu.Unlock()
+	var dm wsDiskMeta
+	if m.croot != "" {
+		dir := store.AccountDir(m.croot, firstNonEmpty(acc.Creds.Team, acc.Creds.EnterpriseID), acc.Creds.UserID)
+		st := store.New(dir)
+		var d *store.BootData
+		if acc.Creds.EnterpriseID != "" {
+			d = st.ReadBootData(acc.Creds.EnterpriseID, acc.Creds.UserID)
+		}
+		if d == nil && acc.Creds.Team != "" {
+			d = st.ReadBootData(acc.Creds.Team, acc.Creds.UserID)
+		}
+		if d != nil {
+			dm.name = d.TeamName
+			dm.icon = d.TeamIcon
+			if d.TeamDomain != "" {
+				if acc.Creds.EnterpriseID != "" {
+					dm.domain = d.TeamDomain + ".enterprise.slack.com"
+				} else {
+					dm.domain = d.TeamDomain + ".slack.com"
+				}
+			}
+		}
+	}
+	m.mu.Lock()
+	if _, ok := m.disk[acc.ID]; !ok {
+		m.disk[acc.ID] = dm
+	} else {
+		dm = m.disk[acc.ID]
+	}
+	m.mu.Unlock()
+	return dm
 }
 
 // saveSignIn stores a `clack login` sign-in: creds.json and the saved set

@@ -62,6 +62,43 @@ func TestAdaptiveRouting(t *testing.T) {
 	}
 }
 
+func TestEnterpriseCrossWorkspaceRouting(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		host := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0]
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		mu.Lock()
+		seen = append(seen, host+":"+method+":"+r.PostForm.Get("token"))
+		mu.Unlock()
+		switch {
+		case method == "custom.channelRead" && host == "team":
+			w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+		default:
+			w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+	c := New(Creds{Token: "team-tok", EnterpriseToken: "ent-tok", EnterpriseID: "E1", TeamURL: srv.URL + "/team/", EnterpriseURL: srv.URL + "/ent/"})
+	ctx := context.Background()
+	for _, m := range []string{"conversations.history", "conversations.info", "chat.postMessage", "conversations.genericInfo"} {
+		if err := c.Call(ctx, m, nil, nil); err != nil {
+			t.Fatalf("%s: %v", m, err)
+		}
+	}
+	if err := c.Call(ctx, "custom.channelRead", nil, nil); err != nil {
+		t.Fatalf("custom.channelRead: %v", err)
+	}
+	mu.Lock()
+	got := strings.Join(seen, " ")
+	mu.Unlock()
+	want := "ent:conversations.history:ent-tok ent:conversations.info:ent-tok ent:chat.postMessage:ent-tok ent:conversations.genericInfo:ent-tok team:custom.channelRead:team-tok ent:custom.channelRead:ent-tok"
+	if got != want {
+		t.Errorf("calls:\n got %s\nwant %s", got, want)
+	}
+}
+
 func TestWebSocketURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"ok":true,"primary_websocket_url":"wss://wss-primary-x.slack.com/","fallback_websocket_url":"wss://wss-backup-x.slack.com/","routing_context":"TE1-2"}`))

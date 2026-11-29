@@ -237,3 +237,36 @@ func TestWorkspaceCycleFollowsListOrder(t *testing.T) {
 	r.tab(t, false)
 	wantSwitches(t, "next from T9", r.got, "T1")
 }
+
+// Mod+Shift+[ / Mod+Shift+] (and shifted "{" / "}" reported on macOS) cycle
+// previous / next workspace, and Mod+Shift+S toggles the workspace switcher
+// popover when workspace switching is wired.
+func TestWorkspaceBracketAndSwitcherShortcuts(t *testing.T) {
+	list := wsTestList(3)
+	modShift := shortcut.Mod() | key.ModShift
+	for _, c := range []struct {
+		name key.Name
+		want string
+	}{
+		{"[", "T1"},
+		{"{", "T1"},
+		{"]", "T3"},
+		{"}", "T3"},
+	} {
+		r := newWsShortcutRig(list, "T2")
+		r.press(t, c.name, modShift)
+		wantSwitches(t, "Mod+Shift+"+string(c.name), r.got, c.want)
+	}
+
+	r := newWsShortcutRig(list, "T1")
+	r.press(t, "S", modShift)
+	if !r.a.workspaceSwitcherOpen() {
+		t.Fatal("Mod+Shift+S did not open workspace switcher popover")
+	}
+	// Switching via Mod+2 closes the open switcher popover and asks for T2.
+	r.digit(t, 2)
+	if r.a.workspaceSwitcherOpen() {
+		t.Error("switching via Mod+2 left the workspace switcher open")
+	}
+	wantSwitches(t, "Mod+2 while switcher open", r.got, "T2")
+}

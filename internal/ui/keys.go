@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image"
 	"io"
 	"strings"
 
@@ -61,7 +62,15 @@ func (a *App) defaultShortcuts() *shortcuts {
 	add("Mod+Shift+T", "Threads", func(a *App) { a.Navigate("threads") })
 	add("Mod+Shift+K", "DMs", func(a *App) { a.Navigate("dms") })
 	add("Mod+Shift+M", "Activity", func(a *App) { a.Navigate("activity") })
-	add("Mod+Shift+S", "Later", func(a *App) { a.Navigate("later") })
+	// Slack IA4 binds Mod+Shift+S to Open workspace switcher when multiple
+	// workspaces / switcher are available; fall back to Later otherwise.
+	add("Mod+Shift+S", "Open workspace switcher", func(a *App) {
+		if a.canOpenWorkspaceSwitcher() {
+			a.toggleWorkspaceSwitcher(image.Rectangle{})
+			return
+		}
+		a.Navigate("later")
+	})
 	add("Mod+Shift+E", "People & user groups", func(a *App) { a.Navigate(peopleRoute) })
 	add("Mod+Shift+L", "Channel browser", func(a *App) { a.Navigate(channelsRoute) })
 	add("Mod+Shift+D", "Toggle sidebar", func(a *App) {
@@ -112,6 +121,12 @@ func (a *App) defaultShortcuts() *shortcuts {
 	s.list = append(s.list,
 		keyBinding{name: key.NameTab, mods: key.ModCtrl, desc: "Next workspace", do: func(a *App) { a.cycleWorkspace(1) }},
 		keyBinding{name: key.NameTab, mods: key.ModCtrl | key.ModShift, desc: "Previous workspace", do: func(a *App) { a.cycleWorkspace(-1) }},
+		// Slack Desktop / macOS tab-switch convention: Mod+Shift+[ / Mod+Shift+]
+		// (charactersIgnoringModifiers reports "{" / "}" when Shift is held on macOS).
+		keyBinding{name: "[", mods: mod | key.ModShift, desc: "Previous workspace", do: func(a *App) { a.cycleWorkspace(-1) }},
+		keyBinding{name: "{", mods: mod | key.ModShift, desc: "Previous workspace", do: func(a *App) { a.cycleWorkspace(-1) }},
+		keyBinding{name: "]", mods: mod | key.ModShift, desc: "Next workspace", do: func(a *App) { a.cycleWorkspace(1) }},
+		keyBinding{name: "}", mods: mod | key.ModShift, desc: "Next workspace", do: func(a *App) { a.cycleWorkspace(1) }},
 	)
 	for _, b := range navBindings(shortcut.GOOS) {
 		desc, dir := "Back", b.dir

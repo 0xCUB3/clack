@@ -184,13 +184,17 @@ func (a *App) handle(ev slack.Event) {
 			TeamID string `json:"team_id"`
 		}
 		_ = json.Unmarshal(ev.Raw, &e)
-		a.S.Lock()
-		if e.Name != "" && (e.TeamID == "" || e.TeamID == a.S.TeamID) {
-			a.S.TeamName = e.Name
-		}
+		a.S.RLock()
 		cur := a.S.TeamID
-		a.S.Unlock()
-		a.setTeamName(firstNonEmpty(e.TeamID, cur), e.Name)
+		a.S.RUnlock()
+		target := firstNonEmpty(e.TeamID, a.iconTeam(), cur)
+		if target != "" {
+			a.setTeamName(target, e.Name)
+		} else if e.Name != "" {
+			a.S.Lock()
+			a.S.TeamName = e.Name
+			a.S.Unlock()
+		}
 		a.emit(Event{Type: "team"})
 	case "emoji_collection_added": // emoji_packs.go
 		a.onEmojiCollectionAdded(ev.Raw)

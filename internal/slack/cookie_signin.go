@@ -58,8 +58,8 @@ func signInCookie(ctx context.Context, ws, ck string) (Creds, error) {
 	if slackURL(a.URL, "https") {
 		c.TeamURL = a.URL
 	}
-	if pt.Org != "" && a.EnterpriseID != "" && pt.OrgURL != "" {
-		c.EnterpriseToken, c.EnterpriseURL = pt.Org, pt.OrgURL
+	if orgTok, orgURL := pt.orgFor(a.EnterpriseID); orgTok != "" && a.EnterpriseID != "" && orgURL != "" {
+		c.EnterpriseToken, c.EnterpriseURL = orgTok, orgURL
 	}
 	return c, nil
 }

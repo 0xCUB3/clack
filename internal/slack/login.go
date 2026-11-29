@@ -136,10 +136,13 @@ func cleanCookie(v, name string) string {
 // pastedTeam is one entry of the JSON the DevTools snippet copies from the
 // user's own signed-in Slack tab (localStorage.localConfig_v2.teams).
 type pastedTeam struct {
-	Name  string `json:"name"`
-	ID    string `json:"id"`
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	Name             string `json:"name"`
+	ID               string `json:"id"`
+	URL              string `json:"url"`
+	Token            string `json:"token"`
+	EnterpriseID     string `json:"enterprise_id"`
+	EnterpriseToken  string `json:"enterprise_api_token"`
+	EnterpriseDomain string `json:"enterprise_domain"`
 }
 
 // expandPastedTeams lets the Token (or Org token) field take the snippet's
@@ -190,30 +193,61 @@ func expandPastedTeams(in *SignInInput) error {
 	}
 	want := strings.ToLower(strings.TrimSpace(in.Workspace))
 	var team, org *pastedTeam
+	orgsByID := map[string]*pastedTeam{}
+	wantOrg := ""
 	for i := range teams {
 		t := &teams[i]
-		switch {
-		case strings.HasPrefix(t.ID, "E"):
+		if strings.HasPrefix(t.ID, "E") {
+			uid := strings.ToUpper(t.ID)
 			if org == nil {
 				org = t
 			}
-		case strings.HasPrefix(t.ID, "T"):
-			host := strings.ToLower(t.URL)
-			if team == nil || (want != "" && strings.Contains(host, want)) {
-				team = t
+			if _, ok := orgsByID[uid]; !ok {
+				orgsByID[uid] = t
 			}
+			if want != "" && strings.Contains(strings.ToLower(t.URL), want) {
+				wantOrg = uid
+				org = t
+			}
+		}
+	}
+	for i := range teams {
+		t := &teams[i]
+		if !strings.HasPrefix(t.ID, "T") {
+			continue
+		}
+		host := strings.ToLower(t.URL)
+		if team == nil ||
+			(want != "" && strings.Contains(host, want)) ||
+			(wantOrg != "" && strings.EqualFold(t.EnterpriseID, wantOrg) && !strings.EqualFold(team.EnterpriseID, wantOrg)) {
+			team = t
 		}
 	}
 	if team == nil || team.Token == "" {
 		return errors.New("the pasted JSON has no workspace (T…) token; make sure you're signed in to the workspace in that tab")
 	}
+	if team.EnterpriseID != "" {
+		if matched, ok := orgsByID[strings.ToUpper(team.EnterpriseID)]; ok {
+			org = matched
+		}
+	}
 	in.Token = team.Token
 	if team.URL != "" {
 		in.Workspace = team.URL
 	}
-	if org != nil && org.Token != "" {
-		in.OrgToken = org.Token
-		in.OrgURL = org.URL
+	orgTok, orgURL := "", ""
+	if org != nil {
+		orgTok, orgURL = org.Token, org.URL
+	}
+	if orgTok == "" && strings.HasPrefix(team.EnterpriseToken, "xoxc-") {
+		orgTok = team.EnterpriseToken
+	}
+	if orgURL == "" && team.EnterpriseDomain != "" {
+		orgURL = enterpriseURLFromDomain(team.EnterpriseDomain)
+	}
+	if orgTok != "" {
+		in.OrgToken = orgTok
+		in.OrgURL = orgURL
 	} else if strings.HasPrefix(strings.TrimSpace(in.OrgToken), "[") || strings.HasPrefix(strings.TrimSpace(in.OrgToken), "{") {
 		in.OrgToken = ""
 	}

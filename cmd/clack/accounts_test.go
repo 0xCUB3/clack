@@ -491,3 +491,55 @@ func TestSessionThatNeverGoesLiveLeavesAccountDirAlone(t *testing.T) {
 		t.Fatal("prepare didn't clear the signed-out mark for a live account")
 	}
 }
+
+func TestWorkspaceNamePrefersEnterpriseURL(t *testing.T) {
+	grid := slack.Creds{
+		Team:          "T01SUB",
+		TeamURL:       "https://sub-class.slack.com/",
+		EnterpriseID:  "E01MIT",
+		EnterpriseURL: "https://mit.enterprise.slack.com/",
+	}
+	if got := workspaceName(grid); got != "mit" {
+		t.Errorf("workspaceName(grid) = %q, want mit", got)
+	}
+	if got := workspaceDomain(grid); got != "mit.enterprise.slack.com" {
+		t.Errorf("workspaceDomain(grid) = %q, want mit.enterprise.slack.com", got)
+	}
+	plain := slack.Creds{Team: "T01PLAIN", TeamURL: "https://acme.slack.com/"}
+	if got := workspaceName(plain); got != "acme" {
+		t.Errorf("workspaceName(plain) = %q, want acme", got)
+	}
+	if got := workspaceDomain(plain); got != "acme.slack.com" {
+		t.Errorf("workspaceDomain(plain) = %q, want acme.slack.com", got)
+	}
+}
+
+func TestWorkspaceMetaReadsBootDataFallback(t *testing.T) {
+	croot := t.TempDir()
+	creds := slack.Creds{
+		Team:          "T01SUB",
+		UserID:        "U01ALICE",
+		EnterpriseID:  "E01MERCOR",
+		EnterpriseURL: "https://mercor.enterprise.slack.com/",
+		TeamURL:       "https://sub.slack.com/",
+	}
+	dir := store.AccountDir(croot, creds.Team, creds.UserID)
+	st := store.New(dir)
+	if err := st.WriteBootData(&store.BootData{
+		Team:       creds.EnterpriseID,
+		User:       creds.UserID,
+		TeamID:     creds.EnterpriseID,
+		TeamName:   "Mercor",
+		TeamDomain: "mercor",
+		TeamIcon:   "https://avatars.invalid/mercor-88.png",
+		Convs:      []slack.Conversation{{ID: "C01GEN", Name: "general"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acc := workspaces.Account{ID: workspaces.Key(creds), Name: "mercor", Creds: creds}
+	meta := newWorkspaceMeta(croot)
+	name, domain, icon := meta.resolve(acc, nil, nil)
+	if name != "Mercor" || domain != "mercor.enterprise.slack.com" || icon != "https://avatars.invalid/mercor-88.png" {
+		t.Fatalf("resolve = (%q, %q, %q), want (Mercor, mercor.enterprise.slack.com, https://avatars.invalid/mercor-88.png)", name, domain, icon)
+	}
+}

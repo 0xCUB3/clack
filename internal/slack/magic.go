@@ -556,6 +556,44 @@ type pageTokens struct {
 	TeamURL string // Team[0]'s address, when the page gave an https slack.com one
 	Org     string
 	OrgURL  string
+	// Orgs holds every Enterprise Grid org (E…) entry seen on the page, so
+	// fillFromAuthTest / signInCookie can pick the org that matches
+	// auth.test's enterprise_id when a session spans more than one org.
+	Orgs map[string]orgTokens
+}
+
+type orgTokens struct {
+	Token string
+	URL   string
+}
+
+var domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// enterpriseURLFromDomain builds https://<domain>.enterprise.slack.com/ when
+// domain is a plain DNS label, else "".
+func enterpriseURLFromDomain(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if !domainLabelRe.MatchString(d) {
+		return ""
+	}
+	return "https://" + d + ".enterprise.slack.com/"
+}
+
+// orgFor returns the org token and URL for enterpriseID: the matching E… entry
+// when known, else the single/fallback org parsed alongside Team[0].
+func (p pageTokens) orgFor(enterpriseID string) (tok, u string) {
+	if enterpriseID != "" && len(p.Orgs) > 0 {
+		if o, ok := p.Orgs[strings.ToUpper(enterpriseID)]; ok {
+			tok, u = o.Token, o.URL
+		}
+	}
+	if tok == "" {
+		tok = p.Org
+	}
+	if u == "" {
+		u = p.OrgURL
+	}
+	return tok, u
 }
 
 // parseIncomingConfig reads the teams map from authPage's
@@ -569,17 +607,18 @@ func parseIncomingConfig(page []byte, teamID string) pageTokens {
 // host first when teamID is empty.
 func parseIncomingConfigFor(page []byte, teamID, host string) pageTokens {
 	var out pageTokens
-	var firstURL, otherURL string
 	loc := incomingConfigRe.FindIndex(page)
 	if loc == nil {
 		return out
 	}
 	var cfg struct {
 		Teams map[string]struct {
-			ID         string `json:"id"`
-			URL        string `json:"url"`
-			Token      string `json:"token"`
-			Enterprise string `json:"enterprise_api_token"`
+			ID               string `json:"id"`
+			URL              string `json:"url"`
+			Token            string `json:"token"`
+			Enterprise       string `json:"enterprise_api_token"`
+			EnterpriseID     string `json:"enterprise_id"`
+			EnterpriseDomain string `json:"enterprise_domain"`
 		} `json:"teams"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(page[loc[1]:])).Decode(&cfg); err != nil {
@@ -590,7 +629,18 @@ func parseIncomingConfigFor(page []byte, teamID, host string) pageTokens {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys) // map order is random; keep the choice stable
-	var first, others []string
+
+	type teamEntry struct {
+		id, url, token     string
+		entID, entTok, ent string
+	}
+	var orgOrder []string
+	orgs := map[string]orgTokens{}
+	var teams []teamEntry
+	wantOrg := ""
+	if strings.HasPrefix(strings.ToUpper(teamID), "E") {
+		wantOrg = strings.ToUpper(teamID)
+	}
 	for _, k := range keys {
 		t := cfg.Teams[k]
 		id := t.ID
@@ -598,11 +648,20 @@ func parseIncomingConfigFor(page []byte, teamID, host string) pageTokens {
 			id = k
 		}
 		if strings.HasPrefix(id, "E") {
-			if strings.HasPrefix(t.Token, "xoxc-") && out.Org == "" {
-				out.Org = t.Token
+			uid := strings.ToUpper(id)
+			o := orgs[uid]
+			if strings.HasPrefix(t.Token, "xoxc-") && o.Token == "" {
+				o.Token = t.Token
 			}
-			if slackURL(t.URL, "https") && strings.Contains(strings.ToLower(t.URL), ".enterprise.slack.com") && out.OrgURL == "" {
-				out.OrgURL = strings.TrimSuffix(t.URL, "/") + "/"
+			if slackURL(t.URL, "https") && strings.Contains(strings.ToLower(t.URL), ".enterprise.slack.com") && o.URL == "" {
+				o.URL = strings.TrimSuffix(t.URL, "/") + "/"
+			}
+			if _, seen := orgs[uid]; !seen {
+				orgOrder = append(orgOrder, uid)
+			}
+			orgs[uid] = o
+			if wantOrg == "" && host != "" && o.URL != "" && strings.EqualFold(urlHost(o.URL), host) {
+				wantOrg = uid
 			}
 			continue
 		}
@@ -611,26 +670,95 @@ func parseIncomingConfigFor(page []byte, teamID, host string) pageTokens {
 			if slackURL(t.URL, "https") {
 				u = strings.TrimSuffix(t.URL, "/") + "/"
 			}
-			if teamID != "" && strings.EqualFold(id, teamID) || teamID == "" && host != "" && u != "" && strings.EqualFold(urlHost(u), host) {
-				if len(first) == 0 {
-					firstURL = u
-				}
-				first = append(first, t.Token)
-			} else {
-				if len(first) == 0 && len(others) == 0 {
-					otherURL = u
-				}
-				others = append(others, t.Token)
+			e := teamEntry{
+				id: id, url: u, token: t.Token,
+				entID: strings.ToUpper(strings.TrimSpace(t.EnterpriseID)),
+				ent:   enterpriseURLFromDomain(t.EnterpriseDomain),
 			}
-		}
-		if strings.HasPrefix(t.Enterprise, "xoxc-") && out.Org == "" {
+			if strings.HasPrefix(t.Enterprise, "xoxc-") {
+				e.entTok = t.Enterprise
+			}
+			if e.entID != "" && (e.entTok != "" || e.ent != "") {
+				o := orgs[e.entID]
+				if o.Token == "" && e.entTok != "" {
+					o.Token = e.entTok
+				}
+				if o.URL == "" && e.ent != "" {
+					o.URL = e.ent
+				}
+				if _, seen := orgs[e.entID]; !seen {
+					orgOrder = append(orgOrder, e.entID)
+				}
+				orgs[e.entID] = o
+			}
+			teams = append(teams, e)
+		} else if strings.HasPrefix(t.Enterprise, "xoxc-") && out.Org == "" {
 			out.Org = t.Enterprise
 		}
 	}
-	out.Team = append(first, others...)
-	out.TeamURL = otherURL
-	if len(first) > 0 {
-		out.TeamURL = firstURL
+	var first, others []teamEntry
+	for _, e := range teams {
+		matched := (teamID != "" && !strings.HasPrefix(strings.ToUpper(teamID), "E") && strings.EqualFold(e.id, teamID)) ||
+			(wantOrg != "" && e.entID != "" && strings.EqualFold(e.entID, wantOrg)) ||
+			(teamID == "" && host != "" && e.url != "" && strings.EqualFold(urlHost(e.url), host))
+		if matched {
+			first = append(first, e)
+		} else {
+			others = append(others, e)
+		}
+	}
+	ordered := append(first, others...)
+	for _, e := range ordered {
+		out.Team = append(out.Team, e.token)
+	}
+	if len(ordered) > 0 {
+		chosen := ordered[0]
+		out.TeamURL = chosen.url
+		entID := chosen.entID
+		if entID == "" {
+			entID = wantOrg
+		}
+		if entID != "" {
+			if o, ok := orgs[entID]; ok {
+				out.Org, out.OrgURL = o.Token, o.URL
+			}
+		}
+		if out.Org == "" && chosen.entTok != "" {
+			out.Org = chosen.entTok
+		}
+		if out.OrgURL == "" && chosen.ent != "" {
+			out.OrgURL = chosen.ent
+		}
+	}
+	if out.Org == "" || out.OrgURL == "" {
+		for _, uid := range orgOrder {
+			o := orgs[uid]
+			if out.Org == "" && o.Token != "" {
+				out.Org = o.Token
+			}
+			if out.OrgURL == "" && o.URL != "" {
+				out.OrgURL = o.URL
+			}
+		}
+	}
+	if out.Org == "" {
+		for _, e := range ordered {
+			if e.entTok != "" {
+				out.Org = e.entTok
+				break
+			}
+		}
+	}
+	if out.OrgURL == "" {
+		for _, e := range ordered {
+			if e.ent != "" {
+				out.OrgURL = e.ent
+				break
+			}
+		}
+	}
+	if len(orgs) > 0 {
+		out.Orgs = orgs
 	}
 	return out
 }
@@ -653,7 +781,11 @@ func (s *magicSession) fillFromAuthTest(ctx context.Context, c *Creds, pt pageTo
 	if len(pt.Team) == 0 {
 		return errors.New("Clack got its own Slack session, but only for the org, not a workspace. Sign in to a workspace in the browser and get a new link")
 	}
-	a, err := s.authTest(ctx, c.TeamURL, pt.Team[0])
+	testURL := c.TeamURL
+	if pt.TeamURL != "" && (strings.HasPrefix(strings.ToUpper(c.Team), "E") || strings.Contains(strings.ToLower(testURL), ".enterprise.slack.com")) {
+		testURL = pt.TeamURL
+	}
+	a, err := s.authTest(ctx, testURL, pt.Team[0])
 	if err != nil {
 		return err
 	}
@@ -663,9 +795,11 @@ func (s *magicSession) fillFromAuthTest(ctx context.Context, c *Creds, pt pageTo
 	c.Token, c.Team, c.UserID, c.EnterpriseID = pt.Team[0], a.TeamID, a.UserID, a.EnterpriseID
 	if slackURL(a.URL, "https") {
 		c.TeamURL = a.URL
+	} else if pt.TeamURL != "" && strings.Contains(strings.ToLower(c.TeamURL), ".enterprise.slack.com") {
+		c.TeamURL = pt.TeamURL
 	}
-	if pt.Org != "" && a.EnterpriseID != "" && pt.OrgURL != "" {
-		c.EnterpriseToken, c.EnterpriseURL = pt.Org, pt.OrgURL
+	if orgTok, orgURL := pt.orgFor(a.EnterpriseID); orgTok != "" && a.EnterpriseID != "" && orgURL != "" {
+		c.EnterpriseToken, c.EnterpriseURL = orgTok, orgURL
 	}
 	return nil
 }

@@ -989,6 +989,7 @@ func gio_onKeys(h C.uintptr_t, event C.CFTypeRef, cstr C.CFTypeRef, ti C.double,
 	str := nsstringToString(cstr)
 	kmods := convertMods(mods)
 	cmd := kmods.Contain(key.ModCommand)
+	ctrl := kmods.Contain(key.ModCtrl)
 	ks := key.Release
 	commanded := false
 	if keyDown {
@@ -1000,10 +1001,10 @@ func gio_onKeys(h C.uintptr_t, event C.CFTypeRef, cstr C.CFTypeRef, ti C.double,
 		C.interpretKeyEvents(w.view, event)
 		// Clack patch 29 (CLACK_PATCHES.md): AppKit's text system sends no
 		// command for a ⌘ press with ⌥ held (⌥⌘B, ⌥⇧⌘D, ⌃⌥⇧⌘D: neither
-		// doCommandBySelector: nor insertText:), and Gio lost those. Such
-		// a press is delivered below instead.
+		// doCommandBySelector: nor insertText:), nor for ⌃Tab / ⌃⇧Tab when
+		// unbound, and Gio lost those. Such presses are delivered below instead.
 		commanded = !w.cmdKeys.pending
-		if cmd && !commanded {
+		if (cmd || ctrl) && !commanded {
 			w.cmdKeys = cmdKeys{}
 		}
 	}
@@ -1016,9 +1017,10 @@ func gio_onKeys(h C.uintptr_t, event C.CFTypeRef, cstr C.CFTypeRef, ti C.double,
 			}
 			if keyDown {
 				w.keysDown[ke.Name] = struct{}{}
-				// doCommandBySelector already processed the event; a command
-				// key without ⌘ that got none went to an input method.
-				if _, isCmd := convertCommandKey(k); isCmd && !cmd || cmd && commanded {
+				// doCommandBySelector already processed command keys (when
+				// commanded) and ⌘ keys; an unmodified command key that got
+				// no selector went to an input method.
+				if _, isCmd := convertCommandKey(k); isCmd && (commanded || (!cmd && !ctrl)) || cmd && commanded {
 					return
 				}
 			} else {

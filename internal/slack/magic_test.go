@@ -378,6 +378,72 @@ func TestParseIncomingConfig(t *testing.T) {
 	}
 }
 
+func TestLoginMagicEnterpriseOrgLinkAndMultiOrg(t *testing.T) {
+	f := newFakeDesktopSlack(t)
+	f.exchange = func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "d", Value: "xoxd-vended%2Fabc", Domain: ".slack.com", Path: "/", Secure: true, HttpOnly: true})
+		json.NewEncoder(w).Encode(map[string]any{"ok": true, "token_results": map[string]any{
+			"z-app-E01MIT0001-abc": map[string]any{"team": map[string]any{"id": "E01MIT0001", "url": "https://mit.enterprise.slack.com/"}, "user": "U1"},
+		}})
+	}
+	f.bootHTML = `<html><script>sessionStorage.incomingConfig = JSON.stringify({"teams":{` +
+		`"E00OTHER01":{"id":"E00OTHER01","url":"https:\/\/other.enterprise.slack.com\/","token":"xoxc-org-other"},` +
+		`"E01MIT0001":{"id":"E01MIT0001","url":"https:\/\/mit.enterprise.slack.com\/","token":"xoxc-org-mit"},` +
+		`"T00OTHER01":{"id":"T00OTHER01","url":"https:\/\/other.slack.com\/","token":"xoxc-other-1","enterprise_id":"E00OTHER01"},` +
+		`"T08PSQ7BQ":{"id":"T08PSQ7BQ","url":"https:\/\/hackclub.slack.com\/","token":"xoxc-vended-1-2-3abc","enterprise_id":"E01MIT0001","enterprise_api_token":"xoxc-org-mit"}` +
+		`}});</script></html>`
+	// auth.test returns E01MIT0001 for xoxc-vended-1-2-3abc by overriding the server handler.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Header.Get("X-Orig-Host")
+		switch {
+		case r.URL.Path == "/api/auth.loginMagicBulk":
+			f.exchange(w, r)
+		case r.URL.Path == "/auth" && host == "app.slack.com":
+			w.Write([]byte(f.bootHTML))
+		case r.URL.Path == "/api/auth.test":
+			r.ParseForm()
+			f.mu.Lock()
+			f.authTests = append(f.authTests, host+" "+r.FormValue("token"))
+			f.mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "team_id": "T08PSQ7BQ", "user_id": "U1", "url": "https://hackclub.slack.com/", "enterprise_id": "E01MIT0001"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	magicTransport = rewriteTransport{srv}
+
+	sets, err := ParseMagicLink("slack://E01MIT0001/magic-login/abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoginMagic(context.Background(), sets, MagicConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EnterpriseID != "E01MIT0001" || c.EnterpriseToken != "xoxc-org-mit" || c.EnterpriseURL != "https://mit.enterprise.slack.com/" {
+		t.Errorf("enterprise creds = %q %q %q", c.EnterpriseID, c.EnterpriseToken, c.EnterpriseURL)
+	}
+	if c.Team != "T08PSQ7BQ" || c.TeamURL != "https://hackclub.slack.com/" {
+		t.Errorf("team creds = %q %q", c.Team, c.TeamURL)
+	}
+	f.mu.Lock()
+	tests := append([]string(nil), f.authTests...)
+	f.mu.Unlock()
+	if strings.Join(tests, ",") != "hackclub.slack.com xoxc-vended-1-2-3abc" {
+		t.Errorf("auth.test went to %v, want workspace host hackclub.slack.com", tests)
+	}
+
+	// enterprise_domain fallback + matching by enterprise host.
+	page := []byte(`incomingConfig = JSON.stringify({"teams":{` +
+		`"T1":{"id":"T1","url":"https:\/\/sub1.slack.com\/","token":"xoxc-t1","enterprise_id":"E1","enterprise_api_token":"xoxc-e1","enterprise_domain":"acme"}` +
+		`}})`)
+	pt := parseIncomingConfigFor(page, "", "acme.enterprise.slack.com")
+	if pt.Org != "xoxc-e1" || pt.OrgURL != "https://acme.enterprise.slack.com/" || pt.TeamURL != "https://sub1.slack.com/" {
+		t.Errorf("enterprise_domain parse = %+v", pt)
+	}
+}
+
 // The kinds the sign-in card has short words for match with errors.Is and
 // leave the error's own text alone (clack login prints it).
 func TestSignInErrorKinds(t *testing.T) {

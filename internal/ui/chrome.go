@@ -515,13 +515,42 @@ func (a *App) layoutRail(gtx layout.Context, top, height int) {
 	// workspace icon 36×36 at (17, top+8), radius 8.
 	ws := gtx.Dp(36)
 	x0 := gtx.Dp(17)
-	at(gtx, image.Pt(x0, top+gtx.Dp(8)), image.Pt(ws, ws), func(gtx layout.Context) layout.Dimensions {
-		return clickArea(gtx, a.clicks.get("rail.team"), nil, func(gtx layout.Context) layout.Dimensions {
+	teamOrg := image.Pt(x0, top+gtx.Dp(8))
+	teamRect := image.Rectangle{Min: teamOrg, Max: teamOrg.Add(image.Pt(ws, ws))}
+	a.ws.railRect = teamRect
+	teamBtn := a.clicks.get("rail.team")
+	if teamBtn.Hovered() || a.workspaceSwitcherOpen() {
+		pad := gtx.Dp(3)
+		ring := image.Rectangle{Min: teamRect.Min.Sub(image.Pt(pad, pad)), Max: teamRect.Max.Add(image.Pt(pad, pad))}
+		a.chrome(gtx, image.Point{}, ring, gtx.Dp(10), c.ChromeActive)
+	}
+	at(gtx, teamOrg, image.Pt(ws, ws), func(gtx layout.Context) layout.Dimensions {
+		return clickArea(gtx, teamBtn, nil, func(gtx layout.Context) layout.Dimensions {
 			return a.teamIcon(gtx, ws)
 		})
 	})
-	if clicked(a.clicks.get("rail.team")) {
-		a.Navigate("home")
+	if bgMentions, bgUnread := a.backgroundUnreadTotals(a.currentWorkspaceID()); bgMentions > 0 {
+		bw := a.railCountWidth(gtx, bgMentions)
+		bh := gtx.Dp(16)
+		bx := min(gtx.Dp(theme.RailW)-bw-gtx.Dp(2), teamRect.Max.X-bw/2)
+		by := max(top+gtx.Dp(2), teamRect.Min.Y-bh/3)
+		at(gtx, image.Pt(bx, by), image.Pt(bw, bh), func(gtx layout.Context) layout.Dimensions {
+			return a.railCount(gtx, bgMentions)
+		})
+	} else if bgUnread {
+		dot := gtx.Dp(8)
+		ring := gtx.Dp(12)
+		cx := teamRect.Max.X - gtx.Dp(1)
+		cy := teamRect.Min.Y + gtx.Dp(1)
+		theme.Circle(gtx, image.Pt(cx, cy), ring, c.ChromeB)
+		theme.Circle(gtx, image.Pt(cx, cy), dot, c.ChromeText)
+	}
+	if clicked(teamBtn) {
+		if a.canOpenWorkspaceSwitcher() {
+			a.toggleWorkspaceSwitcher(teamRect)
+		} else {
+			a.Navigate("home")
+		}
 	}
 
 	y := top + gtx.Dp(61)

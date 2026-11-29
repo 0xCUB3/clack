@@ -358,6 +358,9 @@ func (b *backend) startDeferredTaut(a *App) {
 	}
 	b.tautDeferJS = false
 	startRuntimes(b.taut, b.slick)
+	if !b.tautStarting && (b.taut == nil || chanClosed(b.taut.StartDone())) && (b.slick == nil || chanClosed(b.slick.StartDone())) {
+		a.setBGPluginReady(b.taut, b.slick)
+	}
 	a.runQueuedBGSwitch(b)
 }
 

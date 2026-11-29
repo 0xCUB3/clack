@@ -757,7 +757,12 @@ func (a *App) boot(ctx context.Context) error {
 			a.emit(Event{Type: ev})
 		}
 	}
-	countsIn := make(chan struct{}) // client.counts installed (or failed): sidebar.dms' reopen marks read it
+	countsIn := make(chan struct{})   // client.counts installed (or failed): sidebar.dms' reopen marks and grid hydration read it
+	sectionsIn := make(chan struct{}) // users.channelSections.list answered (or failed): grid hydration reads it
+	var (
+		countsResp *slack.Counts
+		sidebarDMs []slack.SidebarDM
+	)
 	step := func(name string, f func() error) {
 		wg.Add(1)
 		go func() {
@@ -783,8 +788,29 @@ func (a *App) boot(ctx context.Context) error {
 			return errConvs
 		}
 		<-a.warm.done
-		a.installConvs(convs, since)
-		installed("sidebar_changed")
+		gridOrg := a.C.Creds.EnterpriseID != "" && a.C.Creds.EnterpriseToken != ""
+		if !gridOrg {
+			a.installConvs(convs, since)
+			installed("sidebar_changed")
+		} else {
+			if n := a.S.PutConvsSince(convs, since); n > 0 {
+				log.Printf("boot: %d conversations changed here while users.conversations was out keep that", n)
+			}
+			installed("sidebar_changed")
+			<-countsIn
+			<-sectionsIn
+			<-dmsAnswered
+			if extra := a.hydrateGridConvs(ctx, convs, countsResp, sections, sidebarDMs); len(extra) > 0 {
+				convs = append(convs, extra...)
+				if n := a.S.PutConvsSince(extra, since); n > 0 {
+					log.Printf("boot: %d grid conversations changed here while hydrating keep that", n)
+				}
+				installed("sidebar_changed")
+			}
+			if n := a.S.DropBootConvs(a.warmAdded(), convs, since); n > 0 {
+				log.Printf("boot: %d cached conversations no longer listed", n)
+			}
+		}
 		// the DM rows' people, straight away (not after every other step):
 		// the sidebar's DMs, not every DM users.conversations lists (closed
 		// ones aren't rows; their partners are read when something draws
@@ -809,6 +835,7 @@ func (a *App) boot(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		countsResp = c
 		<-a.warm.done
 		if a.installCounts(c, since) {
 			raced.Lock()
@@ -819,6 +846,7 @@ func (a *App) boot(ctx context.Context) error {
 		return nil
 	})
 	step("sections", func() error {
+		defer close(sectionsIn)
 		secs, err := a.C.SectionsAll(ctx)
 		if err != nil {
 			return err // a failed call keeps the boot data's sections
@@ -844,6 +872,7 @@ func (a *App) boot(ctx context.Context) error {
 	step("sidebar.dms", func() error { // which DMs are open (users.conversations has no is_open)
 		dms, err := a.C.SidebarDMs(ctx)
 		if err == nil {
+			sidebarDMs = dms
 			dmsOpen = make(map[string]bool, len(dms))
 			for _, d := range dms {
 				if d.IsOpen {
@@ -902,7 +931,10 @@ func (a *App) boot(ctx context.Context) error {
 		err := a.C.Call(ctx, "team.info", nil, &r)
 		if err == nil {
 			a.S.Lock()
-			a.S.TeamID, a.S.TeamName, a.S.TeamDomain = r.Team.ID, r.Team.Name, r.Team.Domain
+			a.S.TeamID, a.S.TeamDomain = r.Team.ID, r.Team.Domain
+			if a.S.TeamName == "" {
+				a.S.TeamName = r.Team.Name
+			}
 			a.S.Unlock()
 			a.setTeamPlan(r.Team.Plan, r.Team.EnterpriseID) // files_sections.go
 			a.setTeamIcon(r.Team.ID, r.Team.Icon)

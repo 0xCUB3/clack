@@ -2,6 +2,8 @@ package ui
 
 import (
 	"image"
+	"image/png"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/some-du6e/clack/internal/store"
 	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/theme"
+	"github.com/some-du6e/clack/internal/ui/theme/pixeltest"
 	"github.com/some-du6e/clack/internal/workspaces"
 )
 
@@ -53,17 +56,23 @@ func (h *wsHandlers) addCount() int {
 	return h.adds
 }
 
-// menuRow finds the switcher row with key in rows.
+// menuRow finds the switcher row with key in rows (including submenu items).
 func menuRow(rows []popups.MenuItem, key string) (popups.MenuItem, bool) {
 	for _, r := range rows {
 		if r.Key == key {
 			return r, true
 		}
+		if sub, ok := menuRow(r.Sub, key); ok {
+			return sub, true
+		}
 	}
 	return popups.MenuItem{}, false
 }
 
-var twoWorkspaces = []Workspace{{ID: "T111/U1", Name: "Acme"}, {ID: "T222/U1", Name: "Hack Club"}}
+var twoWorkspaces = []Workspace{
+	{ID: "T111/U1", Name: "Acme", Domain: "acme.slack.com"},
+	{ID: "T222/U1", Name: "Hack Club", Domain: "hackclub.enterprise.slack.com"},
+}
 
 // cardEnv draws the sign-in card of a, which must have a login screen.
 func cardEnv(t *testing.T, a *App, sz image.Point) *signInEnv {
@@ -96,32 +105,54 @@ func wsWait(t *testing.T, a *App, what string, ok func() bool) {
 	a.drain()
 }
 
-// The team menu's switcher: a radio row per workspace, a note on the
-// background limits, and Add workspace; nothing without handlers or sign-in.
+// The team menu's switcher: a "Switch workspaces" submenu holding rich Slack
+// workspace rows (with icons, domains, badges, and Mod+1..9 hints) and
+// "Add a workspace"; nothing without handlers or sign-in.
 func TestWorkspaceMenuRows(t *testing.T) {
 	a := loginApp(t, func(slack.SignInInput) error { return nil })
 	a.login = nil // signed in: the menu's rows
 	h := &wsHandlers{}
 	h.wire(a, twoWorkspaces)
+	a.SetCurrentWorkspaceID(func() string { return "T111/U1" })
+	a.SetBackgroundUnread("T222/U1", core.UnreadSummary{Desktop: core.DesktopUnreads{Count: 3, HasUnreads: true}})
+
 	rows := a.workspaceMenuRows()
-	if len(rows) == 0 || rows[0].Header != "Workspaces" {
-		t.Fatalf("rows start %+v, want the Workspaces heading", rows)
+	if len(rows) != 1 || rows[0].Key != "switch-workspaces" || rows[0].Label != "Switch workspaces" {
+		t.Fatalf("rows = %+v, want single Switch workspaces submenu", rows)
 	}
+	if rows[0].BadgeCount != 3 {
+		t.Errorf("Switch workspaces badge = %d, want 3", rows[0].BadgeCount)
+	}
+	sub := rows[0].Sub
 	for _, w := range twoWorkspaces {
-		r, ok := menuRow(rows, "workspace-"+w.ID)
-		if !ok || r.Label != w.Name || !r.Radio || r.Disabled {
+		r, ok := menuRow(sub, "workspace-"+w.ID)
+		if !ok || r.Label != w.Name || r.Widget == nil || r.Disabled {
 			t.Errorf("row for %s: %+v (found %v)", w.ID, r, ok)
 		}
 	}
-	if r, ok := menuRow(rows, "workspaces-note"); !ok || r.Note == "" {
-		t.Errorf("no note on the background limits: %+v", r)
+	if _, ok := menuRow(rows, "workspaces-note"); ok {
+		t.Error("unexpected verbose workspaces-note row in team menu")
 	}
-	add, ok := menuRow(rows, "add-workspace")
-	if !ok || add.Label != "Add workspace…" || add.Do == nil {
-		t.Fatalf("Add workspace row: %+v (found %v)", add, ok)
+	add, ok := menuRow(sub, "add-workspace")
+	if !ok || add.Label != "Add a workspace" || add.Do == nil || add.Widget == nil {
+		t.Fatalf("Add a workspace row: %+v (found %v)", add, ok)
 	}
-	if rows[len(rows)-1].Key != "add-workspace" {
-		t.Errorf("Add workspace isn't last: %q", rows[len(rows)-1].Key)
+	if sub[len(sub)-1].Key != "add-workspace" {
+		t.Errorf("Add a workspace isn't last: %q", sub[len(sub)-1].Key)
+	}
+
+	// Rail switcher entries carry domain, unread counts, and shortcut hints.
+	entries := a.workspaceEntriesFor("T111/U1")
+	if len(entries) != 2 || !entries[0].Current || entries[0].Shortcut == "" || entries[1].Mentions != 3 || entries[1].Domain != "hackclub.enterprise.slack.com" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	a.toggleWorkspaceSwitcher(image.Rect(17, 48, 53, 84))
+	if !a.workspaceSwitcherOpen() {
+		t.Fatal("toggleWorkspaceSwitcher did not open the rail switcher popover")
+	}
+	a.toggleWorkspaceSwitcher(image.Rect(17, 48, 53, 84))
+	if a.workspaceSwitcherOpen() {
+		t.Fatal("second toggleWorkspaceSwitcher did not close the rail switcher popover")
 	}
 }
 
@@ -618,4 +649,76 @@ func TestSwitchFailureToastText(t *testing.T) {
 	if a.login != nil {
 		t.Error("a menu switch failure opened the card")
 	}
+}
+
+// TestWorkspaceSwitcherShots renders the Slack IA4 rail workspace switcher
+// popover and the team menu with Switch workspaces when WS_SHOTS_DIR is set.
+func TestWorkspaceSwitcherShots(t *testing.T) {
+	dir := os.Getenv("WS_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("WS_SHOTS_DIR is unset")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := fakeslack.Start(fakeslack.Small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fs.Close() })
+	e := startEnv(t, fs, t.TempDir())
+	if e.gpu == nil {
+		w, err := pixeltest.NewWindow(e.size.X, e.size.Y)
+		if err != nil {
+			t.Skipf("no GPU renderer: %v", err)
+		}
+		e.gpu = w
+	}
+	e.waitReady()
+	wsList := []Workspace{
+		{ID: "E01ACME/T01ACME/U01", Name: "Acme Corp", Domain: "acme.enterprise.slack.com"},
+		{ID: "T02LABS/U02", Name: "Northstar Labs", Domain: "northstar.slack.com"},
+		{ID: "T03STUDIO/U03", Name: "Studio Collective", Domain: "studio.slack.com"},
+	}
+	e.a.opts.Login = func(slack.SignInInput) error { return nil }
+	e.a.SetCurrentWorkspaceID(func() string { return wsList[0].ID })
+	e.a.SetWorkspaceHandlers(func() []Workspace { return wsList }, func() {}, func(string) {})
+	e.a.SetBackgroundUnread(wsList[1].ID, core.UnreadSummary{Desktop: core.DesktopUnreads{Count: 3, HasUnreads: true}})
+	e.a.SetBackgroundUnread(wsList[2].ID, core.UnreadSummary{Desktop: core.DesktopUnreads{HasUnreads: true}})
+	e.a.drain()
+	e.settle(300 * time.Millisecond)
+
+	grab := func(name string) {
+		e.frame()
+		e.frame()
+		img := image.NewRGBA(image.Rectangle{Max: e.size})
+		if err := e.gpu.Screenshot(img); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Rail workspace switcher popover (light)
+	e.a.openWorkspaceSwitcher(e.a.ws.railRect)
+	grab("workspace-switcher-rail-light.png")
+	e.a.closeWorkspaceSwitcher()
+
+	// 2. Team menu with Switch workspaces submenu (light)
+	e.a.openTeamMenu(image.Pt(58, 91))
+	grab("workspace-team-menu-light.png")
+	e.a.dismissTop()
+
+	// 3. Rail workspace switcher popover (dark)
+	e.setDark(true)
+	e.a.openWorkspaceSwitcher(e.a.ws.railRect)
+	grab("workspace-switcher-rail-dark.png")
+	e.a.closeWorkspaceSwitcher()
+	e.setDark(false)
 }

@@ -464,3 +464,26 @@ func TestMacNotifierShowAndCheck(t *testing.T) {
 	show()
 	waitFor("the denied check", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.dropped == desktop.AuthDenied })
 }
+
+// TestMacNotifierStartsAtLaunch verifies that startNotifier registers the
+// Notification Center delegate and requests macOS authorization at startup
+// before the first message arrives, respects the Notifications gate, and
+// runs once when Notifications is re-enabled.
+func TestMacNotifierStartsAtLaunch(t *testing.T) {
+	fc := newFakeCenter()
+	off := false
+	a := &App{notify: newMacNotifier(fc), prefs: prefs{Notifications: &off}}
+	a.startNotifier()
+	if h, r, _, _ := fc.counts(); h != 0 || r != 0 {
+		t.Fatalf("with notifications off: handlers=%d requests=%d, want 0, 0", h, r)
+	}
+	a.toggleNotify()
+	if h, r, _, _ := fc.counts(); h != 1 || r != 1 {
+		t.Fatalf("after enabling notifications: handlers=%d requests=%d, want 1, 1", h, r)
+	}
+	// Idempotent on subsequent startup/toggle calls.
+	a.startNotifier()
+	if h, r, _, _ := fc.counts(); h != 1 || r != 1 {
+		t.Fatalf("after second startNotifier: handlers=%d requests=%d, want 1, 1", h, r)
+	}
+}

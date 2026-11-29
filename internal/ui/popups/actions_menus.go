@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -567,10 +568,7 @@ func NewTeamMenu(h Host, anchor image.Point, switcher ...MenuItem) *Menu {
 	if team.Name == "" {
 		team.Name = "Hack Club"
 	}
-	domain := teamDomain(h) + ".slack.com"
-	if snap.EnterpriseID != "" || team.Domain == "" || team.Domain == "hackclub" {
-		domain = teamDomain(h) + ".enterprise.slack.com"
-	}
+	domain := workspaceMenuDomain(h, snap)
 	header := func(gtx layout.Context, hl bool) layout.Dimensions {
 		th := h.Theme()
 		cl := colorsOf(th)
@@ -582,7 +580,7 @@ func NewTeamMenu(h Host, anchor image.Point, switcher ...MenuItem) *Menu {
 		}
 		x := dp(gtx, 24)
 		at(gtx, image.Pt(x, (sz.Y-dp(gtx, 36))/2), func(gtx layout.Context) layout.Dimensions {
-			return avatar(gtx, h, team.Icon, 36)
+			return workspaceTile(gtx, h, team.ID, team.Name, team.Icon, 36)
 		})
 		x += dp(gtx, 48)
 		tw := maxInt(1, sz.X-x-dp(gtx, 24+15+8))
@@ -648,6 +646,45 @@ func NewTeamMenu(h Host, anchor image.Point, switcher ...MenuItem) *Menu {
 	}
 	items = append(items, MenuItem{Key: "sign-out", Label: nsIa4.T("Sign out"), Do: actSignOut(h)})
 	return NewMenuOpts(h, items, MenuOpts{Anchor: pointRect(anchor), Width: 320})
+}
+
+// workspaceMenuDomain returns the workspace or Enterprise Grid host shown under
+// the workspace name in the team menu header (e.g. mercor.enterprise.slack.com
+// rather than a sub-workspace subdomain on Enterprise Grid).
+func workspaceMenuDomain(h Host, snap core.Snapshot) string {
+	if c := h.Core(); c != nil && c.C != nil {
+		if snap.EnterpriseID != "" {
+			if host := hostOfURL(c.C.Creds.EnterpriseURL); host != "" {
+				return host
+			}
+		}
+		if host := hostOfURL(c.C.Creds.TeamURL); host != "" {
+			return host
+		}
+	}
+	if snap.EnterpriseID != "" || snap.Team.Domain == "" || snap.Team.Domain == "hackclub" {
+		return teamDomain(h) + ".enterprise.slack.com"
+	}
+	return teamDomain(h) + ".slack.com"
+}
+
+func hostOfURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if !strings.HasSuffix(host, ".slack.com") && !strings.HasSuffix(host, ".slack-gov.com") {
+		return ""
+	}
+	return host
 }
 
 // teamMenuTools is HomeHeaderMenu's tools list (a2) as far as Clack draws

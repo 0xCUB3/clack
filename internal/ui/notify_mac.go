@@ -161,6 +161,11 @@ func newMacNotifier(sys macNoteSys) *macNotifier {
 	return &macNotifier{sys: sys, now: time.Now, showWait: macNoteShowWait, notes: map[string]*desktopNote{}, dropped: -1}
 }
 
+// Start registers the Notification Center delegate and requests authorization
+// at app startup so macOS prompts before the first notification arrives and
+// clicks on already-delivered notifications route immediately.
+func (m *macNotifier) Start() { m.start() }
+
 // start is NotificationPresenterMac's constructor, before the first
 // notification: the center's delegate, and authorization for alerts,
 // sounds and badges (macOS asks the user the first time).

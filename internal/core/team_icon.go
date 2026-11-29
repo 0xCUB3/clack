@@ -120,18 +120,35 @@ func (a *App) applyTeamIcon() bool {
 	cur := a.S.TeamID
 	a.S.RUnlock()
 	a.mu.Lock()
-	raw, ok := a.icon.icons[team]
-	if !ok { // not fetched yet: the current team's (team.info at boot)
-		raw, ok = a.icon.icons[cur]
+	raw, haveIcon := a.icon.icons[team]
+	if !haveIcon { // not fetched yet: the current team's (team.info at boot)
+		raw, haveIcon = a.icon.icons[cur]
 	}
+	name := a.icon.names[team]
+	fallbackName := a.icon.names[cur]
 	a.mu.Unlock()
-	if !ok {
-		return false
+	if name == "" && team != "" && team == a.C.Creds.EnterpriseID {
+		if u, ok := a.S.RawUser(a.C.Creds.UserID); ok && u.EnterpriseUser != nil {
+			name = u.EnterpriseUser.EnterpriseName
+		}
 	}
-	u := pickTeamIcon(raw, railIconPx)
+	if name == "" {
+		name = fallbackName
+	}
+	changed := false
+	var iconURL string
+	if haveIcon {
+		iconURL = pickTeamIcon(raw, railIconPx)
+	}
 	a.S.Lock()
-	changed := a.S.TeamIcon != u
-	a.S.TeamIcon = u
+	if haveIcon && a.S.TeamIcon != iconURL {
+		a.S.TeamIcon = iconURL
+		changed = true
+	}
+	if name != "" && a.S.TeamName != name {
+		a.S.TeamName = name
+		changed = true
+	}
 	a.S.Unlock()
 	return changed
 }
@@ -169,6 +186,7 @@ func (a *App) refreshTeamIcon(ctx context.Context) {
 		}
 	}
 	changed = a.fetchTeam(ctx, team) || changed
+	changed = a.applyTeamIcon() || changed
 	if changed {
 		a.emit(Event{Type: "team"})
 	}
@@ -211,10 +229,11 @@ func (a *App) fetchTeam(ctx context.Context, team string) bool {
 	return changed
 }
 
-// setTeamName records a team's name (team.info, team_rename).
-func (a *App) setTeamName(team, name string) {
+// setTeamName records a team's name (team.info, team_rename) and refreshes
+// the displayed workspace/org name; it reports whether the display changed.
+func (a *App) setTeamName(team, name string) bool {
 	if team == "" || name == "" {
-		return
+		return false
 	}
 	a.mu.Lock()
 	if a.icon.names == nil {
@@ -222,6 +241,7 @@ func (a *App) setTeamName(team, name string) {
 	}
 	a.icon.names[team] = name
 	a.mu.Unlock()
+	return a.applyTeamIcon()
 }
 
 // customResponseTeam is the team Slack shows as the sender of a Slackbot

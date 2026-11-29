@@ -43,6 +43,19 @@ func (nopNotifier) NotifyActions(string, string, []string, func(string)) error {
 // nsGrowl is the namespace of Slack's notification strings (gaJC's eA).
 var nsGrowl = i18n.NS("growl")
 
+// startNotifier initializes the platform notification center at app startup
+// (installing the response delegate and requesting authorization before the
+// first message arrives, instead of dropping the first alert while a prompt
+// is pending).
+func (a *App) startNotifier() {
+	if !a.noteGate() {
+		return
+	}
+	if st, ok := a.osNotifier().(interface{ Start() }); ok {
+		st.Start()
+	}
+}
+
 // Notify shows a desktop notification if enabled.
 func (a *App) Notify(title, body string) { a.notifyShow(title, body, nil) }
 

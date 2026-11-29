@@ -110,11 +110,14 @@ func validCookieValue(s string) bool {
 // Desktop reports whether c is Clack's own desktop-style session.
 func (c Creds) Desktop() bool { return c.Session == SessionDesktop }
 
-// entMethods must be called with the org token on the enterprise host
-// (they answer team_is_restricted on the team host). Everything else goes to
-// the team host first. Call also learns at runtime: a team_is_restricted
-// answer moves a method to the enterprise host, enterprise_is_restricted
-// moves it back (users.conversations, conversations.members need the team).
+// entMethods go to the enterprise host with the org token on Enterprise Grid:
+// org-scoped methods (which answer team_is_restricted on the team host) and
+// conversation/message/file methods (which need the org token to reach channels
+// in other sub-workspaces of the same Grid org). Everything else goes to the
+// team host first. Call also learns at runtime: a team_is_restricted answer
+// moves a method to the enterprise host, enterprise_is_restricted moves it
+// back (users.conversations, conversations.members, users.setPhoto need the
+// team).
 var entMethods = map[string]bool{
 	"client.counts": true, "users.channelSections.list": true, "client.getWebSocketURL": true,
 	"users.channelSections.channels.bulkUpdate": true, "users.channelSections.create": true,
@@ -122,10 +125,30 @@ var entMethods = map[string]bool{
 	"users.channelSections.set": true, "users.channelSections.createLink": true, // the menus (core/section_menu.go)
 	"activity.feed": true, "activity.views": true, "saved.list": true, "saved.add": true, "saved.delete": true,
 	"saved.update": true, "later.list": true, "client.dms": true, "drafts.list": true, "client.init": true,
-	"client.channels": true, "users.prefs.get": true, "users.prefs.set": true, "subscriptions.thread.getView": true,
-	"subscriptions.thread.add": true, "subscriptions.thread.remove": true, "subscriptions.thread.mark": true,
-	"messages.list": true, "search.modules.people": true, "search.modules.channels": true,
-	"search.modules.messages": true, "search.modules.files": true, "commands.list": true,
+	"client.channels": true, "users.prefs.get": true, "users.prefs.set": true, "users.prefs.setNotifications": true,
+	"subscriptions.thread.getView": true, "subscriptions.thread.add": true, "subscriptions.thread.remove": true,
+	"subscriptions.thread.mark": true, "messages.list": true, "search.modules.people": true,
+	"search.modules.channels": true, "search.modules.messages": true, "search.modules.files": true,
+	"commands.list": true,
+	// Cross-workspace conversation, message, reaction, pin, bookmark, star and
+	// file methods: on a multi-workspace Enterprise Grid org, the single
+	// workspace token only sees one sub-workspace's channels and answers
+	// channel_not_found for channels in other sub-workspaces.
+	"conversations.history": true, "conversations.info": true, "conversations.replies": true,
+	"conversations.mark": true, "conversations.view": true, "conversations.genericInfo": true,
+	"conversations.join": true, "conversations.leave": true, "conversations.open": true,
+	"conversations.close": true, "conversations.archive": true, "conversations.unarchive": true,
+	"conversations.rename": true, "conversations.setTopic": true, "conversations.setPurpose": true,
+	"conversations.invite": true,
+	"chat.postMessage": true, "chat.update": true, "chat.delete": true,
+	"chat.deleteAttachment": true, "chat.getPermalink": true,
+	"chat.scheduleMessage": true, "chat.scheduledMessages.list": true, "chat.deleteScheduledMessage": true,
+	"reactions.add": true, "reactions.remove": true,
+	"pins.list": true, "pins.add": true, "pins.remove": true,
+	"bookmarks.list": true, "bookmarks.add": true, "bookmarks.edit": true, "bookmarks.remove": true,
+	"stars.list": true, "stars.add": true, "stars.remove": true,
+	"files.info": true, "files.list": true, "files.delete": true,
+	"files.getUploadURL": true, "files.getUploadURLExternal": true, "files.completeUploadExternal": true,
 	// the results page's DMs tab and the popover's Recent messages: the
 	// team host answers team_is_restricted for search.inline (verified
 	// 2026-11-08)
@@ -473,12 +496,17 @@ func (c *Client) Call(ctx context.Context, method string, params url.Values, out
 	ent := c.useEnt(method)
 	err := c.callOn(ctx, method, ent, params, out)
 	var se *Error
-	if c.Creds.EnterpriseToken != "" && errors.As(err, &se) &&
-		((!ent && se.Code == "team_is_restricted") || (ent && se.Code == "enterprise_is_restricted")) {
-		c.routeMu.Lock()
-		c.learned[method] = !ent
-		c.routeMu.Unlock()
-		err = c.callOn(ctx, method, !ent, params, out)
+	if c.Creds.EnterpriseToken != "" && errors.As(err, &se) {
+		if (!ent && se.Code == "team_is_restricted") || (ent && se.Code == "enterprise_is_restricted") {
+			c.routeMu.Lock()
+			c.learned[method] = !ent
+			c.routeMu.Unlock()
+			err = c.callOn(ctx, method, !ent, params, out)
+		} else if !ent && se.Code == "channel_not_found" {
+			if err2 := c.callOn(ctx, method, true, params, out); err2 == nil {
+				return nil
+			}
+		}
 	}
 	return err
 }

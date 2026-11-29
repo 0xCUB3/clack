@@ -648,12 +648,23 @@ func main() {
 	// The workspace switcher. The UI passes a workspaces key (SetCurrentWorkspaceID
 	// returns hub.liveKey, the same keys). Resolution reads the store, so it runs
 	// off the UI goroutine.
+	wsMeta := newWorkspaceMeta(croot)
 	a.SetCurrentWorkspaceID(hub.liveKey)
 	a.SetWorkspaceHandlers(
 		func() []ui.Workspace {
+			var live *core.App
+			if c := a.Core(); c != nil {
+				live = c
+			}
+			liveKey := ui.WorkspaceKey(live)
 			var out []ui.Workspace
 			for _, acc := range hub.accounts() {
-				out = append(out, ui.Workspace{ID: acc.ID, Name: acc.Name})
+				var l *core.App
+				if liveKey != "" && acc.ID == liveKey {
+					l = live
+				}
+				name, domain, icon := wsMeta.resolve(acc, l, pool.Core(acc.ID))
+				out = append(out, ui.Workspace{ID: acc.ID, Name: name, Domain: domain, Icon: icon})
 			}
 			return out
 		},

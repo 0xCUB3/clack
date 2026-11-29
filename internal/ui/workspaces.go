@@ -1,20 +1,22 @@
 package ui
 
 import (
-	"strconv"
+	"image"
 	"time"
 
 	"gioui.org/widget"
 	"github.com/some-du6e/clack/internal/slack"
 
 	"github.com/some-du6e/clack/internal/ui/popups"
+	"github.com/some-du6e/clack/internal/ui/shortcut"
 )
 
 // Workspace is one workspace the user has signed in to on this device, as
 // the switcher lists it. ID is the workspace's key (workspaces.Key: the
-// same ID the caller's store uses). Name is its title.
+// same ID the caller's store uses). Name is its display title, Domain its
+// Slack host (e.g. mercor.enterprise.slack.com), and Icon its image URL.
 type Workspace struct {
-	ID, Name string
+	ID, Name, Domain, Icon string
 }
 
 // switchTimeout is how long a switch may stay "Opening…" before the card
@@ -22,12 +24,15 @@ type Workspace struct {
 // SwitchWorkspaceFailed; the timeout covers a caller that does neither.
 const switchTimeout = 60 * time.Second
 
-// workspaceState is the caller's side of the switcher (the setters below).
+// workspaceState is the caller's side of the switcher (the setters below)
+// plus the rail switcher popover state.
 type workspaceState struct {
 	list     func() []Workspace
 	add      func()
 	switchTo func(id string)
 	current  func() string
+	switcher *popups.Menu    // open rail workspace switcher popover, if any
+	railRect image.Rectangle // last laid-out top-left rail workspace icon rect
 }
 
 // SetWorkspaceHandlers wires the workspace switcher to the caller (cmd/clack:
@@ -138,9 +143,10 @@ func (a *App) currentWorkspaceID() string {
 	return a.ws.current()
 }
 
-// requestSwitch asks the caller to switch to workspace key from the team
-// menu. Picking the workspace already open does nothing.
+// requestSwitch asks the caller to switch to workspace key from the switcher
+// or keyboard shortcut. Picking the workspace already open does nothing.
 func (a *App) requestSwitch(key string) {
+	a.closeWorkspaceSwitcher()
 	if a.ws.switchTo == nil || key == "" || key == a.currentWorkspaceID() {
 		return
 	}
@@ -193,51 +199,125 @@ func (a *App) loadChoices(l *loginScreen) {
 	}
 }
 
+// canOpenWorkspaceSwitcher reports whether clicking the rail workspace icon
+// or pressing Mod+Shift+S should open Slack's workspace switcher popover.
+func (a *App) canOpenWorkspaceSwitcher() bool {
+	return a.ws.list != nil || a.opts.Login != nil
+}
+
+// workspaceSwitcherOpen reports whether the rail workspace switcher popover
+// is currently visible.
+func (a *App) workspaceSwitcherOpen() bool {
+	if a.ws.switcher != nil && a.ws.switcher.Dismissed() {
+		a.ws.switcher = nil
+	}
+	return a.ws.switcher != nil
+}
+
+func (a *App) closeWorkspaceSwitcher() {
+	if a.ws.switcher != nil {
+		a.ws.switcher.Dismiss()
+		a.ws.switcher = nil
+	}
+}
+
+// openWorkspaceSwitcher opens Slack's IA4 workspace switcher popover beside
+// anchor (the top-left rail workspace icon).
+func (a *App) openWorkspaceSwitcher(anchor image.Rectangle) {
+	if !a.canOpenWorkspaceSwitcher() {
+		return
+	}
+	if anchor.Empty() {
+		anchor = a.ws.railRect
+	}
+	if anchor.Empty() {
+		x, y, s := a.px(17), a.px(48), a.px(36)
+		anchor = image.Rect(x, y, x+s, y+s)
+	}
+	var add func()
+	if a.opts.Login != nil {
+		add = a.BeginAddWorkspace
+	}
+	entries := a.workspaceEntriesFor(a.currentWorkspaceID())
+	m := popups.NewWorkspaceSwitcher(a, anchor, entries, add)
+	a.ws.switcher = m
+	a.ShowOverlay(m)
+}
+
+// toggleWorkspaceSwitcher opens the rail workspace switcher popover, or closes
+// it if it is already open.
+func (a *App) toggleWorkspaceSwitcher(anchor image.Rectangle) {
+	if a.workspaceSwitcherOpen() {
+		a.closeWorkspaceSwitcher()
+		a.Invalidate()
+		return
+	}
+	a.openWorkspaceSwitcher(anchor)
+}
+
+// workspaceEntriesFor converts the saved workspace list into rich Slack IA4
+// workspace switcher rows with live unread badges and Mod+1..9 hints.
+func (a *App) workspaceEntriesFor(cur string) []popups.WorkspaceEntry {
+	if a.ws.list == nil {
+		return nil
+	}
+	list := a.ws.list()
+	out := make([]popups.WorkspaceEntry, 0, len(list))
+	for i, w := range list {
+		entry := popups.WorkspaceEntry{
+			ID:       w.ID,
+			Name:     w.Name,
+			Domain:   w.Domain,
+			Icon:     w.Icon,
+			Current:  w.ID == cur,
+			Disabled: a.ws.switchTo == nil,
+			Do:       func() { a.requestSwitch(w.ID) },
+		}
+		if i < 9 {
+			entry.Shortcut = shortcut.Format("Mod+" + itoa(i+1))
+		}
+		if w.ID != cur {
+			if s, ok := a.backgroundUnread(w.ID); ok {
+				entry.Mentions = s.Desktop.Count
+				entry.HasUnread = s.Desktop.HasUnreads || s.HomeUnread || s.DMUnread
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // workspaceMenuRows are the team menu's switcher rows, above Invite people:
-// the workspaces saved on this device (the open one checked), a note on what
-// happens to the others, and Add workspace. Nothing when the caller set no
-// list and sign-in isn't available.
+// a "Switch workspaces" submenu holding Slack's rich workspace switcher rows
+// and "Add a workspace" (matching Slack IA4), or just "Add a workspace" when
+// sign-in is wired without a saved list.
 func (a *App) workspaceMenuRows() []popups.MenuItem {
 	return a.workspaceRowsFor(a.currentWorkspaceID())
 }
 
 // workspaceRowsFor is workspaceMenuRows with the open workspace's key cur.
 func (a *App) workspaceRowsFor(cur string) []popups.MenuItem {
-	var rows []popups.MenuItem
-	if a.ws.list != nil {
-		rows = append(rows, popups.MenuItem{Header: "Workspaces"})
-		for _, w := range a.ws.list() {
-			right := ""
-			if w.ID != cur {
-				if s, ok := a.backgroundUnread(w.ID); ok {
-					switch {
-					case s.Desktop.Count > 99:
-						right = "99+"
-					case s.Desktop.Count > 0:
-						right = strconv.Itoa(s.Desktop.Count)
-					case s.Desktop.HasUnreads || s.HomeUnread || s.DMUnread:
-						right = "•"
-					}
-				}
-			}
-			rows = append(rows, popups.MenuItem{
-				Key:      "workspace-" + w.ID,
-				Label:    w.Name,
-				Right:    right,
-				Radio:    true,
-				Checked:  w.ID == cur,
-				Disabled: a.ws.switchTo == nil,
-				Do:       func() { a.requestSwitch(w.ID) },
-			})
-		}
-		note := "Clack signs in to one workspace at a time here. Other workspaces don't send notifications until you switch to them."
-		if ok, _ := a.BackgroundNotificationsAvailable(); ok {
-			note = "Other saved workspaces stay connected in the background for notifications and unread badges. Accounts sharing a Slack session or Grid org connect when you switch to them."
-		}
-		rows = append(rows, popups.MenuItem{Key: "workspaces-note", Note: note})
-	}
+	var add func()
 	if a.opts.Login != nil {
-		rows = append(rows, popups.MenuItem{Key: "add-workspace", Label: "Add workspace…", Icon: "plus", Do: a.BeginAddWorkspace})
+		add = a.BeginAddWorkspace
 	}
-	return rows
+	if a.ws.list != nil {
+		entries := a.workspaceEntriesFor(cur)
+		sub := popups.WorkspaceSwitcherItems(a, entries, add)
+		mentions, hasUnreads := a.backgroundUnreadTotals(cur)
+		item := popups.MenuItem{
+			Key:        "switch-workspaces",
+			Label:      "Switch workspaces",
+			BadgeCount: mentions,
+			Sub:        sub,
+		}
+		if mentions == 0 && hasUnreads {
+			item.Right = "•"
+		}
+		return []popups.MenuItem{item}
+	}
+	if add != nil {
+		return popups.WorkspaceSwitcherItems(a, nil, add)
+	}
+	return nil
 }

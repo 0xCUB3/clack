@@ -370,6 +370,9 @@ func (a *App) toggleNotify() {
 	v := !a.notifyOn()
 	a.prefs.Notifications = &v
 	a.syncNotifyGate()
+	if v {
+		a.startNotifier()
+	}
 	a.savePrefs()
 }
 

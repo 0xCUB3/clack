@@ -57,4 +57,17 @@ func TestExpandPastedTeams(t *testing.T) {
 	if err := expandPastedTeams(&bad); err == nil {
 		t.Fatal("want error without a T… team")
 	}
+	multi := SignInInput{
+		Workspace: "mit.enterprise.slack.com",
+		Token: `[{"id":"E0","url":"https://other.enterprise.slack.com/","token":"xoxc-other-org"},` +
+			`{"id":"E1","url":"https://mit.enterprise.slack.com/","token":"xoxc-mit-org"},` +
+			`{"id":"T0","url":"https://other.slack.com/","token":"xoxc-t0","enterprise_id":"E0"},` +
+			`{"id":"T1","url":"https://sub1.slack.com/","token":"xoxc-t1","enterprise_id":"E1"}]`,
+	}
+	if err := expandPastedTeams(&multi); err != nil {
+		t.Fatal(err)
+	}
+	if multi.Token != "xoxc-t1" || multi.OrgToken != "xoxc-mit-org" || multi.OrgURL != "https://mit.enterprise.slack.com/" {
+		t.Errorf("multi-org expand = %+v", multi)
+	}
 }
