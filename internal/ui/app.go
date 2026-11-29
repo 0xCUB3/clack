@@ -74,8 +74,12 @@ type Options struct {
 	Login func(in slack.SignInInput) error
 	// Started is the process start time, for the startup-latency log.
 	Started time.Time
-	// SignOut forgets the stored credentials.
-	SignOut func()
+	// SignOut forgets the open workspace's stored credentials. It runs on the
+	// UI goroutine, after Taut's saved copy is dropped and before the session
+	// is torn down. A non-nil error keeps the session open and the UI says
+	// Clack couldn't sign out; it is never shown as signed out. Nil: nothing
+	// is stored.
+	SignOut func() error
 	// SwitchAccount signs in with other credentials (Taut's api.accounts):
 	// save them and reconnect. Nil: plugins can't switch accounts.
 	SwitchAccount func(c slack.Creds)
@@ -226,9 +230,10 @@ type App struct {
 	toastClick      gesture.Click // a rich toast's links (toast_slack.go)
 	keys            *shortcuts
 	login           *loginScreen
-	intro           *intro // the introduction: first launch, or replayed (intro.go)
-	welcome         *intro // the sign-in backdrop's state when no introduction runs
-	motionOverride  int    // tests: 1 reduced motion, -1 full motion, 0 the OS and Slack's setting
+	ws              workspaceState // the team menu's switcher (workspaces.go)
+	intro           *intro         // the introduction: first launch, or replayed (intro.go)
+	welcome         *intro         // the sign-in backdrop's state when no introduction runs
+	motionOverride  int            // tests: 1 reduced motion, -1 full motion, 0 the OS and Slack's setting
 	// inert: the introduction's preview renderer (intro_preview_child.go):
 	// no Dock, taskbar or tray badge, no notification, sound or bounce
 	inert bool

@@ -831,6 +831,15 @@ const cookies = {
   getAll: (q) => Promise.resolve(go('cookie', 'getAll', q || {})),
 }
 
+/**
+ * What Go takes for a saved account. A list entry goes by its key
+ * (ENTERPRISE/TEAM/USER, or TEAM/USER outside Grid: the workspace store's
+ * Key), which stays unique when Grid users share a user ID across workspaces. A bare user ID or a key string passes through as before;
+ * Go resolves a bare user ID only while one saved account has it.
+ */
+const accountRef = (account) =>
+  account !== null && typeof account === 'object' ? account.key || account.userId : account
+
 class AccountSwitcher {
   constructor() {
     this.supported = !!goOr(false, 'accountsSupported')
@@ -838,8 +847,8 @@ class AccountSwitcher {
   list() {
     return Promise.resolve(go('accounts', 'list'))
   }
-  forget(userId) {
-    return Promise.resolve(go('accounts', 'forget', userId))
+  forget(account) {
+    return Promise.resolve(go('accounts', 'forget', accountRef(account)))
   }
   validate() {
     return Promise.resolve(go('accounts', 'validate'))
@@ -847,8 +856,8 @@ class AccountSwitcher {
   captureCurrent() {
     return Promise.resolve(go('accounts', 'captureCurrent'))
   }
-  switchTo(userId) {
-    return Promise.resolve(go('accounts', 'switchTo', userId))
+  switchTo(account) {
+    return Promise.resolve(go('accounts', 'switchTo', accountRef(account)))
   }
   addAccount() {
     return Promise.resolve(go('accounts', 'addAccount'))

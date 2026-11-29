@@ -167,7 +167,9 @@ func init() {
 		return popups.NewModal(a, popups.ModalOpts{Title: title, Body: body, Width: 800, HeadH: 76, Flush: true, BasePry: true, OnClose: done, HoverCards: true,
 			Class: "p-prefs_dialog__modal p-prefs_dialog__modal--ia_layout"}) // Slack's classes on the prefs c-sk-modal
 	}
-	mkTeamMenu = func(a *App, anchor image.Point) Overlay { return popups.NewTeamMenu(a, a.anchor(anchor)) }
+	mkTeamMenu = func(a *App, anchor image.Point) Overlay {
+		return popups.NewTeamMenu(a, a.anchor(anchor), a.workspaceMenuRows()...)
+	}
 	mkUserMenu = func(a *App, anchor image.Point) Overlay { return popups.NewUserMenu(a, a.anchor(anchor)) }
 	mkChannelMenu = func(a *App, anchor image.Point, ch string) Overlay {
 		return popups.NewChannelMenu(a, a.anchor(anchor), ch)

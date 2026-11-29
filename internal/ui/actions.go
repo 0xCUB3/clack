@@ -2,9 +2,13 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"image"
+	"log"
 	"strings"
 
+	"github.com/some-du6e/clack/internal/slack"
+	"github.com/some-du6e/clack/internal/taut"
 	"github.com/some-du6e/clack/internal/ui/composer"
 	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/shortcut"
@@ -196,10 +200,64 @@ func (a *App) openStatusFromShortcut() {
 	a.ShowOverlay(popups.NewSetStatusModalFromShortcut(a))
 }
 
+// tautForget drops Taut's saved copy of a workspace through a running
+// runtime; tautForgetSaved does it offline in the folder dir (no runtime
+// there). Vars: tests catch the calls.
+var (
+	tautForget      = (*taut.Taut).ForgetWorkspace
+	tautForgetSaved = taut.ForgetSavedAccount
+)
+
+// errTautBusy: Taut is starting or still closing, so its saved copy can't be
+// edited safely yet.
+var errTautBusy = errors.New("taut is starting or closing")
+
+// forgetTautCopy drops Taut's saved copy of creds' workspace. A running
+// runtime does it itself. With none, the file is edited offline, but only
+// when no runtime is starting or still closing: such a runtime would write
+// its secrets back, restoring the copy. UI goroutine.
+func (a *App) forgetTautCopy(creds slack.Creds) error {
+	b := a.data
+	if b == nil {
+		return nil
+	}
+	switch {
+	case b.taut != nil:
+		return tautForget(b.taut, creds)
+	case b.tautStarting || tautClosing.Load() > 0:
+		return errTautBusy
+	}
+	return tautForgetSaved(a.inertPluginDir("taut"), creds)
+}
+
+// signOut signs out of the open workspace on this device. Clack is signed
+// out only when every step succeeds, in this order: Taut's saved copy of
+// the workspace is dropped (on the running Taut), the stored credentials are
+// forgotten (Options.SignOut), and then the session is torn down. An error at
+// either step keeps the session open and says the sign-out didn't finish. A
+// partial sign-out (the stored credentials gone, the session still open) is
+// the caller's to recover, so the text doesn't claim either state. UI goroutine.
 func (a *App) signOut() {
 	a.closeInspectSession() // inspect_wire.go
-	if a.opts.SignOut != nil && a.data == nil {
-		a.opts.SignOut() // deletes the stored credentials
+	var creds slack.Creds
+	if c := a.Core(); c != nil && c.C != nil {
+		creds = c.C.Creds
+	}
+	if err := a.forgetTautCopy(creds); err != nil {
+		if errors.Is(err, errTautBusy) {
+			log.Printf("sign-out: %v", err)
+			a.Toast("Clack is still starting its plugins. Try signing out again in a moment.")
+			a.Invalidate()
+			return
+		}
+		a.signOutFailed("Taut's saved copy", err)
+		return
+	}
+	if a.opts.SignOut != nil {
+		if err := a.opts.SignOut(); err != nil {
+			a.signOutFailed("the stored credentials", err)
+			return
+		}
 	}
 	a.closeVideos()       // the players go with the session (video.go)
 	composer.CloseClips() // and a clip recording, never into the next session
@@ -212,5 +270,16 @@ func (a *App) signOut() {
 	a.convos, a.convoOrder = nil, nil
 	a.login = newLoginScreen()
 	a.Toast("Signed out on this device. Your Slack session in other apps isn't affected.")
+	a.Invalidate()
+}
+
+// signOutFailedText is the toast when sign-out didn't finish.
+const signOutFailedText = "Couldn't finish signing out. Try again."
+
+// signOutFailed says the sign-out didn't finish. The error is logged, not
+// shown: it can name files or workspace ids.
+func (a *App) signOutFailed(what string, err error) {
+	log.Printf("sign-out: %s: %v", what, err)
+	a.Toast(signOutFailedText)
 	a.Invalidate()
 }

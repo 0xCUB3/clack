@@ -55,6 +55,7 @@ type dpopKey struct {
 	priv   *ecdsa.PrivateKey
 	path   string
 	header string // base64url of the JWT header (it carries the public key)
+	ref    string // the Creds.DPoP value that names this key (dpop_account.go)
 }
 
 // dpopKeyPath is where the key for domain lives under dir. domain must be
@@ -73,7 +74,9 @@ func loadOrCreateDPoPKey(dir, domain string) (*dpopKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	d, _ := normHost(domain)
 	if k, err := loadDPoPKey(p); err == nil {
+		k.ref = d
 		return k, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -82,15 +85,26 @@ func loadOrCreateDPoPKey(dir, domain string) (*dpopKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	b, err := encodeDPoPPEM(priv)
+	if err != nil {
+		return nil, err
+	}
+	if err := WriteSecretFile(p, b); err != nil {
+		return nil, err
+	}
+	_ = RestrictDir(filepath.Dir(p))
+	k := newDPoPKey(priv, p)
+	k.ref = d
+	return k, nil
+}
+
+// encodeDPoPPEM is a key as the PKCS#8 PEM Clack saves.
+func encodeDPoPPEM(priv *ecdsa.PrivateKey) ([]byte, error) {
 	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return nil, err
 	}
-	if err := WriteSecretFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})); err != nil {
-		return nil, err
-	}
-	_ = RestrictDir(filepath.Dir(p))
-	return newDPoPKey(priv, p), nil
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
 }
 
 // loadDPoPKey reads an existing key (os.ErrNotExist if there is none).
@@ -271,17 +285,14 @@ func (c *Client) EnableDPoP(dir string) error {
 	if c.dpop == nil {
 		return nil
 	}
-	p, err := dpopKeyPath(dir, c.Creds.DPoP)
+	k, err := loadDPoPRef(dir, c.Creds.DPoP)
 	if err == nil {
-		var k *dpopKey
-		if k, err = loadDPoPKey(p); err == nil {
-			c.dpop.mu.Lock()
-			if c.dpop.failed == errDPoPNotLoaded {
-				c.dpop.key, c.dpop.failed = k, nil
-			}
-			c.dpop.mu.Unlock()
-			return nil
+		c.dpop.mu.Lock()
+		if c.dpop.failed == errDPoPNotLoaded {
+			c.dpop.key, c.dpop.failed = k, nil
 		}
+		c.dpop.mu.Unlock()
+		return nil
 	}
 	reason := "its key couldn't be loaded"
 	if errors.Is(err, os.ErrNotExist) {

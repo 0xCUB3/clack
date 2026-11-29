@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"gioui.org/io/semantic"
 	"image"
 	"image/color"
 	"math"
@@ -295,11 +296,18 @@ func (a *App) loginLinkView(gtx layout.Context, f *introFrame, enter time.Time, 
 	}
 	// While Clack signs in the controls dim. They stay enabled (the field
 	// keeps its focus); updateLogin ignores them meanwhile.
-	dim := float32(1 - 0.62*clamp01(l.follow(&l.dimV, springSmooth, l.busy)))
+	dim := float32(1 - 0.62*clamp01(l.follow(&l.dimV, springSmooth, l.busy || l.switching)))
 	ctl := gtx
 	send := l.follow(&l.sendV, springPop, l.link.Len() > 0)
 
 	y := f.d(38)
+	if a.canBackFromAdd(l) {
+		// adding a workspace: back to the one the card came from, top left
+		bs := f.d(36)
+		br := image.Rect(x0-f.d(8), f.d(14), x0-f.d(8)+bs, f.d(14)+bs)
+		semantic.LabelOp("Back to " + l.backName).Add(gtx.Ops)
+		a.loginCircleButton(ctl, f, &l.back, br, "chevron-left")
+	}
 	// the badge
 	bd := f.df(60)
 	bc := f32.Pt(float32(cx), float32(y)+bd/2)
@@ -399,6 +407,26 @@ func (a *App) loginLinkView(gtx layout.Context, f *introFrame, enter time.Time, 
 	l.put(f, "signin-secret", piece(610, 8), f32.Point{}, image.Point{}, ntC)
 	y += f.d(18) + f.d(24)
 
+	// the saved workspaces, one button each: the user's pick, never automatic
+	if !l.adding && a.ws.switchTo != nil {
+		for i, w := range l.choices {
+			r := image.Rect(x0, y, x1, y+f.d(40))
+			g := ctl
+			if l.busy || l.switching {
+				g = gtx.Disabled()
+			}
+			cC, _ := recordOps(gtx, func() int {
+				a.loginGlassButton(g, f, l.choiceBtns[i], r, "Continue to "+w.Name, 14)
+				return r.Dy()
+			})
+			l.put(f, "signin-choice", piece(590, 8), f32.Point{}, image.Point{}, cC)
+			y += r.Dy() + f.d(8)
+		}
+		if len(l.choices) > 0 {
+			y += f.d(12)
+		}
+	}
+
 	// Having trouble? · Advanced
 	ftC, _ := recordOps(gtx, func() int {
 		ta, aa := "Having trouble?", "Advanced"
@@ -452,6 +480,10 @@ func (l *loginScreen) titleText() string {
 	switch {
 	case l.busy:
 		return "Signing in…"
+	case l.switching && l.switchName != "":
+		return "Opening " + l.switchName + "…"
+	case l.switching:
+		return "Opening your workspace…"
 	case l.waiting:
 		return "Waiting for Slack…"
 	}
@@ -463,6 +495,8 @@ func (l *loginScreen) subLine() loginLine {
 	switch {
 	case l.err != "":
 		return loginLine{s: l.err, err: true}
+	case l.switching:
+		return loginLine{s: "Clack is signing in to that workspace."}
 	case l.busy && l.busyLink:
 		return loginLine{s: "Slack is giving Clack its own session."}
 	case l.busy:

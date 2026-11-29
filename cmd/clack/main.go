@@ -35,6 +35,7 @@ import (
 	"github.com/some-du6e/clack/internal/slick"
 	"github.com/some-du6e/clack/internal/store"
 	"github.com/some-du6e/clack/internal/ui"
+	"github.com/some-du6e/clack/internal/workspaces"
 )
 
 // mainAt is when package main's variables were set: the loader, the Go
@@ -324,45 +325,44 @@ func main() {
 	images := imgcache.New(imgcache.PublicFetch, "", nil)
 	croot := cacheRoot(cfg)
 	go store.PurgeOldVersions(croot) // Slack's store_out_of_date: older layouts go
-	// The live session. A desktop session's client saves its rotated
-	// cookies to creds.json, but only while it is the live one: after a
-	// sign-out or an account switch, a late write from the old client must
-	// not bring its credentials back.
-	var (
-		liveMu sync.Mutex
-		live   *slack.Client
-	)
-	setLive := func(c *slack.Client) {
-		liveMu.Lock()
-		old := live
-		live = c
-		liveMu.Unlock()
-		if old != nil && old != c {
-			old.PersistSession(nil)
-		}
+	// The saved workspaces and the live account (accounts.go). creds.json is
+	// the active account, workspaces.json the saved set; accountHub moves
+	// them together. A store we can't read is left alone: one account, and
+	// nothing is overwritten.
+	var saved accountStore
+	if ws, err := workspaces.Open(filepath.Join(filepath.Dir(*credsPath), "workspaces.json")); err != nil {
+		log.Printf("workspaces: %v (only the active account is kept)", err)
+	} else {
+		saved = ws
 	}
-	// a desktop session's last rotated cookies, before the process ends
-	flushSession := func() {
-		liveMu.Lock()
-		c := live
-		liveMu.Unlock()
-		if c != nil {
-			c.FlushSession()
-		}
+	hub := newAccountHub(*credsPath, saved)
+	// A sign-out a crash or error cut short is finished before creds.json is
+	// read. If that fails, startup shows the sign-in screen, never the account.
+	recErr := hub.recoverPending()
+	if recErr != nil {
+		log.Printf("sign out: %v", recErr)
 	}
+	// flushSession writes the live desktop session's last rotated cookies
+	// before the process ends.
+	flushSession := hub.flush
 	opts := ui.Options{ConfigDir: cfg, Dark: *dark, Started: started, NoRealtime: *noRealtime, InvokedOnStartup: *startup,
 		LogDir: logs.Dir(), LogTail: logs.Tail, Spellcheck: true,
-		SignOut: func() {
-			setLive(nil)
+		// SignOut runs on the UI goroutine before the session is torn down. An
+		// error keeps the session open and the UI reports it. The active account
+		// is forgotten; the saved others stay. A failure after the record exists
+		// is finished by the next Sign out, or at the next start (recoverPending).
+		SignOut: func() error {
+			if err := hub.signOut(); err != nil {
+				log.Printf("sign out: %v", err)
+				return err
+			}
 			// the account's images go with its cache (the UI drops the
 			// rest: core.App.DropCache)
 			if d := images.Dir(); d != "" {
 				images.SetDir("")
 				go func() { _ = os.RemoveAll(d) }() // <account dir>/img, set by build
 			}
-			liveMu.Lock()
-			_ = os.Remove(*credsPath)
-			liveMu.Unlock()
+			return nil
 		},
 		OnWindowEvent: func(e event.Event) {
 			desktop.SetWindowIcon(e, icon.PNG32, icon.PNG64, icon.PNG128, icon.PNG512)
@@ -453,49 +453,57 @@ func main() {
 		logs.Exit("the X server's connection broke (the X session ended, or the server stopped or was killed)", time.Second)
 	}
 	cacheDir := filepath.Join(cfg, "cache")
-	// build makes the session's client, store and core: it reads the
-	// DPoP key, so after sign-in or an account switch it runs off the UI
-	// goroutine and only Attach is posted.
-	build := func(creds slack.Creds) *core.App {
+	// build makes a session for creds: its client, core and cache store. It
+	// doesn't make anything live or touch the UI: signIn and finish do that.
+	// The DPoP key is set up by activate, after the live pointer swap.
+	build := func(creds slack.Creds) session {
 		c := slack.New(creds)
 		if creds.Desktop() {
-			c.PersistSession(func(nc slack.Creds) error {
-				liveMu.Lock()
-				defer liveMu.Unlock()
-				if live != c {
-					return nil
-				}
-				return slack.WriteCreds(*credsPath, nc)
-			})
+			c.PersistSession(hub.persist(c))
 		}
-		setLive(c)
-		acct := store.AccountDir(croot, firstNonEmpty(creds.Team, creds.EnterpriseID), creds.UserID)
-		migrateLegacyCache(cfg, acct, creds.UserID)
-		go store.RemoveBootFiles(acct) // alpha.28's boot snapshot (it held message text)
-		st := store.New(acct)
-		st.ClearSignedOut() // signed in again: an earlier sign-out's unfinished mark isn't this session's
+		dir := store.AccountDir(croot, firstNonEmpty(creds.Team, creds.EnterpriseID), creds.UserID)
+		st := store.New(dir)
 		svc := core.New(c, st)
-		images.SetDir(filepath.Join(acct, "img"))
-		// After core.New (which listens for the session ending): a bound
-		// session whose DPoP key won't load sends nothing and goes back to
-		// the sign-in screen.
-		if err := c.EnableDPoP(filepath.Dir(*credsPath)); err != nil {
+		return session{c: c, svc: svc, st: st, creds: creds, dir: dir}
+	}
+	// activate finishes a live session's DPoP setup. A legacy shared key moves
+	// onto the account's own key (EnableDPoPIsolated), and the new reference is
+	// saved by FlushSession through the live client's persist callback, which
+	// only saves once the client is live. So this runs after the swap.
+	activate := func(s session) {
+		if err := s.c.EnableDPoPIsolated(filepath.Dir(*credsPath)); err != nil {
 			log.Printf("slack: %v", err)
 		}
-		// https slack.com hosts (files.slack.com, …) need the session
-		// cookie and stay in memory (core.Fetch). Everything else is
-		// fetched with no credentials (imgcache.PublicFetch): https on
-		// Slack's CDNs directly, any other host and any http URL (unfurls,
-		// attachment and block images, bot icons, plugin CSS) through
-		// Slack's image proxy so a sender never sees your IP address, and
-		// never from a private address.
-		images.SetFetcher(imgcache.SessionFetch(c.CredentialsOK, func(ctx context.Context, raw string) ([]byte, error) {
-			b, _, err := svc.Fetch(ctx, raw)
+		s.c.FlushSession()
+	}
+	// attach shows a live session on the UI goroutine: its image cache on
+	// its account's folder, then its UI.
+	attach := func(s session) {
+		images.SetDir(filepath.Join(s.dir, "img"))
+		images.SetFetcher(imgcache.SessionFetch(s.c.CredentialsOK, func(ctx context.Context, raw string) ([]byte, error) {
+			b, _, err := s.svc.Fetch(ctx, raw)
 			return b, err
 		}))
-		return svc
+		a.Attach(s.svc, cacheDir)
 	}
-	connect := func(creds slack.Creds) { a.Attach(build(creds), cacheDir) }
+	// finish readies a committed session off the UI goroutine, then attaches
+	// it, unless a later sign-in, switch or sign-out has superseded it: then
+	// it is dropped.
+	finish := func(s session, gen uint64) {
+		go func() {
+			prepareSession(cfg, s)
+			if hub.current(gen) {
+				activate(s)
+			}
+			a.Post(func() {
+				if !hub.current(gen) {
+					hub.discard(s)
+					return
+				}
+				attach(s)
+			})
+		}()
+	}
 	login := func(in slack.SignInInput) error {
 		var (
 			c   slack.Creds
@@ -509,15 +517,21 @@ func main() {
 		if err != nil {
 			return err
 		}
-		if err := slack.WriteCreds(*credsPath, c); err != nil {
+		s, gen, err := hub.signIn(build, c, true) // the sign-in goroutine, not the UI's
+		if err != nil {
 			return err
 		}
-		svc := build(c) // the sign-in goroutine, not the UI's
-		a.Post(func() { a.Attach(svc, cacheDir) })
+		finish(s, gen)
 		return nil
 	}
-	if err == nil {
-		connect(creds)
+	// The saved creds are the live account unless a sign-out for them is
+	// pending (blocks): then the sign-in screen shows, and nothing connects.
+	if err == nil && !hub.blocks(creds) {
+		s := build(creds)
+		hub.adoptStartup(s.c, creds)
+		prepareSession(cfg, s)
+		activate(s)
+		attach(s)
 		a.SetLoginHandler(login) // for "Sign out" → sign back in
 	} else {
 		a.SetLogin(login)
@@ -527,22 +541,59 @@ func main() {
 		log.Printf("desktop: started with a slack:// %s", linkKind(link))
 		openLink(link)
 	}
-	// Taut's api.accounts: switch to other saved credentials.
-	// Called on the UI goroutine: the file writes and build run off it.
+	// The UI's account switch (api.accounts, the workspace switcher).
+	// switchTo picks the freshest creds for the account and restores the
+	// previous one when the switch fails. The UI is told before anything
+	// attaches: SwitchWorkspaceFailed, then the restored session or the
+	// sign-in screen.
 	a.SetSwitchAccount(func(c slack.Creds) {
 		go func() {
-			if err := slack.CheckCredsHosts(c); err != nil {
+			had := hub.liveKey() != ""
+			s, gen, err := hub.switchTo(build, c)
+			if err != nil {
 				log.Printf("accounts: %v", err)
+				// shown whatever the outcome; the text says what the user is left with
+				a.SwitchWorkspaceFailed(switchOutcome(had, s.c != nil))
+			}
+			if s.c == nil {
+				a.Post(func() { a.SetLogin(login) })
 				return
 			}
-			if err := slack.WriteCreds(*credsPath, c); err != nil {
-				log.Printf("accounts: %v", err)
-				return
-			}
-			svc := build(c)
-			a.Post(func() { a.Attach(svc, cacheDir) })
+			finish(s, gen)
 		}()
 	})
+	// The workspace switcher. The UI passes a workspaces key (SetCurrentWorkspaceID
+	// returns hub.liveKey, the same keys). Resolution reads the store, so it runs
+	// off the UI goroutine.
+	a.SetCurrentWorkspaceID(hub.liveKey)
+	a.SetWorkspaceHandlers(
+		func() []ui.Workspace {
+			var out []ui.Workspace
+			for _, acc := range hub.accounts() {
+				out = append(out, ui.Workspace{ID: acc.ID, Name: acc.Name})
+			}
+			return out
+		},
+		// add: the UI's card does the work (BeginAddWorkspace stops the
+		// session and shows sign-in; signIn saves the old account when the new
+		// sign-in succeeds). Nothing to prepare here.
+		func() {},
+		func(id string) {
+			go func() {
+				if err := hub.preflight(); err != nil {
+					// before the UI tears the live session down
+					a.SwitchWorkspaceFailed("Couldn't switch workspaces. Your current workspace is still open.")
+					return
+				}
+				acc, ok := resolveAccount(hub.accounts(), id)
+				if !ok {
+					a.SwitchWorkspaceFailed("That workspace isn't saved on this computer anymore.")
+					return
+				}
+				a.SwitchWorkspace(acc.Creds)
+			}()
+		},
+	)
 	if os.Getenv("CLACK_TIMING") != "" || os.Getenv("YOLOSLACK_TIMING") != "" {
 		log.Printf("timing: main ready: %v", time.Since(started).Round(100*time.Microsecond))
 	}
@@ -721,7 +772,7 @@ func loginCLI(path, workspace string) error {
 		if err != nil {
 			return err
 		}
-		if err := slack.WriteCreds(path, creds); err != nil {
+		if err := saveSignIn(path, creds); err != nil {
 			return err
 		}
 		fmt.Printf("Signed in as %s on %s with Clack's own session. Credentials saved to %s\n", creds.UserID, creds.TeamURL, path)
@@ -745,7 +796,7 @@ func loginCLI(path, workspace string) error {
 	if err != nil {
 		return err
 	}
-	if err := slack.WriteCreds(path, creds); err != nil {
+	if err := saveSignIn(path, creds); err != nil {
 		return err
 	}
 	fmt.Printf("Signed in as %s on %s. Credentials saved to %s\n", creds.UserID, creds.TeamURL, path)

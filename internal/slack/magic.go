@@ -156,8 +156,8 @@ func magicBase(h string) (string, error) {
 
 // MagicConfig is optional context for LoginMagic.
 type MagicConfig struct {
-	// DPoPDir is where per-domain DPoP keys live (next to creds.json). A
-	// link that asks for DPoP fails to sign in without one.
+	// DPoPDir is where DPoP keys live (next to creds.json), one per sign-in
+	// (dpop_account.go). A link that asks for DPoP fails to sign in without one.
 	DPoPDir string
 }
 
@@ -235,10 +235,21 @@ type magicResult struct {
 // cookies Slack vends, then finds the session's xoxc token (bootToken) and
 // checks it with auth.test. The returned Creds hold only what Slack issued
 // to this client: no cookie or token from the browser.
-func LoginMagic(ctx context.Context, sets []MagicTokenSet, cfg MagicConfig) (Creds, error) {
+func LoginMagic(ctx context.Context, sets []MagicTokenSet, cfg MagicConfig) (out Creds, err error) {
 	if len(sets) == 0 {
 		return Creds{}, errors.New("the sign-in link has no tokens")
 	}
+	// Every DPoP key this sign-in saved. A failed sign-in deletes them all;
+	// a successful one keeps only the key of the session it returns.
+	var made []*dpopKey
+	var keep *dpopKey
+	defer func() {
+		for _, k := range made {
+			if err != nil || k != keep {
+				k.discard()
+			}
+		}
+	}()
 	jar, _ := cookiejar.New(nil)
 	hc := magicClient(jar)
 	var (
@@ -265,10 +276,11 @@ func LoginMagic(ctx context.Context, sets []MagicTokenSet, cfg MagicConfig) (Cre
 			return Creds{}, errors.New("this sign-in link asks for a DPoP key, and Clack has nowhere to keep one (no config directory)")
 		}
 		if s.RequiresDPoP {
-			k, err := loadOrCreateDPoPKey(cfg.DPoPDir, s.BaseDomain)
+			k, err := newAccountDPoPKey(cfg.DPoPDir, s.BaseDomain)
 			if err != nil {
 				return Creds{}, fmt.Errorf("couldn't set up the DPoP key Slack asked for: %w", err)
 			}
+			made = append(made, k)
 			key = k
 		}
 		r, err := magicExchange(ctx, hc, s, key)
@@ -291,7 +303,8 @@ func LoginMagic(ctx context.Context, sets []MagicTokenSet, cfg MagicConfig) (Cre
 		Session: SessionDesktop, Cookie: d, TeamURL: res.Team.URL, Team: res.Team.ID,
 	}
 	if dpop != nil {
-		c.DPoP = resBase
+		c.DPoP = dpop.ref
+		keep = dpop
 	}
 	c.Cookies = encodeCookies(withoutCookie(cookies, "d")) // d lives in Cookie
 	sess := &magicSession{hc: hc, dpop: dpop}

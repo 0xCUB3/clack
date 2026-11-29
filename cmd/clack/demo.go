@@ -222,7 +222,7 @@ func demoMain(args []string, stdout, stderr io.Writer) int {
 	images := imgcache.New(sess.Fetch, filepath.Join(cacheDir, "img"), nil)
 	banner := "Quillfeather Paper Co. and everyone in it are made up. Nothing here connects to Slack. (clack demo --reset starts over)"
 	uopts := ui.Options{ConfigDir: dir, Dark: *dark, Started: started, Demo: banner,
-		SignOut: func() {},
+		SignOut: func() error { return nil },
 		OnWindowEvent: func(e event.Event) {
 			desktop.SetWindowIcon(e, icon.PNG32, icon.PNG64, icon.PNG128, icon.PNG512)
 		},

@@ -61,6 +61,12 @@ var (
 // up) still talks to this runtime, and its plugins must still patch.
 var tautOwner atomic.Pointer[taut.Bridge]
 
+// tautClosing counts Taut runtimes detached from the UI and not yet closed.
+// Close runs off the UI goroutine and can take seconds, and a runtime keeps
+// its saved accounts in memory and writes them back, so sign-out doesn't edit
+// Taut's files offline while this is above zero (actions.go forgetTautCopy).
+var tautClosing atomic.Int32
+
 // startTaut connects Taut plugins (internal/taut) to the native UI
 // through slackc. taut.New reads the plugin config only; no JS engine
 // starts unless a plugin is enabled.
@@ -117,6 +123,9 @@ func (b *backend) startTautAsync(a *App) {
 						slackc.SetBridge(nil)
 						slackc.Reset()
 					}
+				}
+				if t != nil {
+					tautClosing.Add(1) // counted before the async close starts (closeTaut)
 				}
 				go closeTaut(s, t) // stopped (sign-out, quit) meanwhile
 				return
@@ -323,7 +332,8 @@ func (b *backend) stopTaut() {
 func (b *backend) detachTaut() {
 	b.slick = nil
 	if b.taut != nil {
-		b.taut.Detach() // an Attached post after this binds nothing (its Close comes later)
+		tautClosing.Add(1) // until closeTaut returns: its runtime may still write its secrets
+		b.taut.Detach()    // an Attached post after this binds nothing (its Close comes later)
 		popups.SetTaut(nil)
 		messages.SetTaut(nil)
 		composer.SetTaut(nil)
@@ -338,6 +348,9 @@ func (b *backend) detachTaut() {
 // closeTaut stops Slick and Taut's runtime (any goroutine; it can take
 // seconds: each plugin's stop hook runs).
 func closeTaut(s *slick.Slick, t *taut.Taut) {
+	if t != nil {
+		defer tautClosing.Add(-1) // paired with the count taken when t was detached
+	}
 	if s != nil { // Slick runs on Taut's runtime: close it first
 		_ = s.Close()
 	}

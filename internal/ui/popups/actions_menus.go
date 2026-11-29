@@ -558,8 +558,10 @@ func actLeave(h Host, convID, name, okMsg string) {
 
 // ---- team menu (Hack Club ▾) ----
 
-// NewTeamMenu builds the workspace menu (320 wide) below anchor.
-func NewTeamMenu(h Host, anchor image.Point) *Menu {
+// NewTeamMenu builds the workspace menu (320 wide) below anchor. switcher
+// rows (ui's workspace list and Add workspace) go under the header, then a
+// divider; they have no divider of their own.
+func NewTeamMenu(h Host, anchor image.Point, switcher ...MenuItem) *Menu {
 	snap, _ := actSnapshot(h)
 	team := snap.Team
 	if team.Name == "" {
@@ -608,6 +610,10 @@ func NewTeamMenu(h Host, anchor image.Point) *Menu {
 	items := []MenuItem{
 		{Key: "team-blurb-menu-item", Widget: header},
 		Sep(),
+	}
+	if len(switcher) > 0 {
+		items = append(items, switcher...)
+		items = append(items, Sep())
 	}
 	// "Invite people to …" (key invite-people, show: canUserSeeInviteModal)
 	// opens the invite modal from the team menu (invite.go)

@@ -132,9 +132,8 @@ type backend struct {
 	// warmAt is when the boot data's sidebar was applied (a warm start:
 	// core.WarmSnapshot), before Boot answered; the boot placeholder lifts
 	// on it as on booted (reveal.go)
-	warmAt    time.Time
-	onSignOut func()
-	app       *App
+	warmAt time.Time
+	app    *App
 
 	// noteIgnoreDND are the messages ("channel/ts") a dnd_override showed
 	// with Do Not Disturb ignored, Slack's _ignore_dnd; noteDNDHeld (and
@@ -175,8 +174,11 @@ func (a *App) Attach(c *core.App, cacheDir string) {
 		c.SetQuipEdit(*on)
 	}
 	a.data = newBackend(c, cacheDir)
-	a.data.onSignOut = a.opts.SignOut
-	if a.win != nil && a.login == nil {
+	// a session is open: the sign-in card (with any switch or add in
+	// progress) is done. Done here, not on the card's own success, so a
+	// switch from the card or the menu ends it too.
+	a.login = nil
+	if a.win != nil {
 		a.data.start(a)
 	}
 }
@@ -1997,9 +1999,6 @@ func (b *backend) signOut() {
 	// images) before stop's background save could write it again.
 	b.core.DropCache()
 	_ = b.stop()
-	if b.onSignOut != nil {
-		b.onSignOut()
-	}
 }
 
 // openURL opens a link in the system browser (http, https and mailto only;

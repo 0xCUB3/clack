@@ -140,8 +140,8 @@ func TestLoginMagicDPoP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DPoP != "slack.com" {
-		t.Errorf("creds DPoP %q", c.DPoP)
+	if !strings.HasPrefix(c.DPoP, "slack.com:") {
+		t.Fatalf("creds DPoP %q, want a per-sign-in key reference", c.DPoP)
 	}
 	reqs := f.requests()[n0:]
 	want := []string{"https://slack.com/api/auth.loginMagicBulk", "https://app.slack.com/auth", "https://hackclub.slack.com/api/auth.test"}
@@ -156,8 +156,12 @@ func TestLoginMagicDPoP(t *testing.T) {
 		}
 		key = pub
 	}
-	if _, err := os.Stat(filepath.Join(dir, "dpop-keys", "slack.com.pem")); err != nil {
+	_, id, _ := parseDPoPRef(c.DPoP)
+	if _, err := os.Stat(dpopAccountKeyPath(dir, id)); err != nil {
 		t.Error(err)
+	}
+	if keyFileExists(filepath.Join(dir, "dpop-keys", "slack.com.pem")) {
+		t.Error("a new sign-in wrote the shared slack.com key")
 	}
 	// Unbound links send no proof at all.
 	n0 = len(f.requests())

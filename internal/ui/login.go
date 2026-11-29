@@ -45,6 +45,7 @@ type loginScreen struct {
 	troubleBtn widget.Clickable // "Having trouble?"
 	advToggle  widget.Clickable // "Advanced"
 	advBack    widget.Clickable // Advanced's back button
+	back       widget.Clickable // adding a workspace: back to the one it came from
 	copyPage   widget.Clickable // Having trouble? > Copy page link
 	pageCopied bool
 
@@ -57,6 +58,22 @@ type loginScreen struct {
 	copied    bool
 	tokenBtn  widget.Clickable // Advanced's "Use a token instead"
 	tokenForm bool             // it is open: the snippet and the token fields
+
+	// adding a workspace (BeginAddWorkspace): the card came from the team
+	// menu. backTo is the workspace Back reconnects, backName its title.
+	adding   bool
+	backTo   string
+	backName string
+	// a saved workspace is opening (a choice on this card, Back, or a menu
+	// switch that ended the session): "Opening…", no input, until Attach
+	// ends the card or SwitchWorkspaceFailed says why not (or switchTimeout)
+	switching  bool
+	switchName string
+	switchAt   time.Time
+	// the saved workspaces, read once when the card shows; the user picks one
+	wsLoaded   bool
+	choices    []Workspace
+	choiceBtns []*widget.Clickable
 
 	advanced bool // the token form
 	trouble  bool // "Having trouble?" is open
@@ -165,6 +182,20 @@ func (a *App) updateLogin(gtx layout.Context) {
 		l.focused = true
 	}
 	a.loginPasteKeys(gtx)
+	a.loadChoices(l)
+	if l.switching {
+		if l.switchAt.IsZero() {
+			l.switchAt = l.now
+		} else if l.now.Sub(l.switchAt) > switchTimeout {
+			l.switching, l.switchName, l.switchAt = false, "", time.Time{}
+			l.err = "Clack didn't open that workspace. Try again, or sign in."
+		}
+	}
+	for i, w := range l.choices {
+		if l.choiceBtns[i].Clicked(gtx) && !l.busy && !l.switching {
+			a.chooseWorkspace(w)
+		}
+	}
 	open := l.openSignIn.Clicked(gtx)
 	if l.reopen.Clicked(gtx) {
 		open = true
@@ -181,6 +212,9 @@ func (a *App) updateLogin(gtx layout.Context) {
 		if l.tokenForm {
 			l.focusTo, l.focused = &l.token, false
 		}
+	}
+	if l.back.Clicked(gtx) && !l.busy {
+		a.backFromAddWorkspace()
 	}
 	if l.copyPage.Clicked(gtx) {
 		loginWriteClipboard(gtx, desktopSignInURL)
@@ -243,7 +277,7 @@ func (a *App) updateLogin(gtx layout.Context) {
 		}
 	}
 	switch {
-	case l.busy:
+	case l.busy || l.switching:
 	case esc:
 		// Esc backs out one step: the tips, Advanced, the waiting
 		switch {
@@ -254,6 +288,8 @@ func (a *App) updateLogin(gtx layout.Context) {
 			l.tokenForm, l.pasteNote = false, ""
 		case l.waiting:
 			l.waiting, l.sso = false, false
+		case l.adding:
+			a.backFromAddWorkspace()
 		}
 	case open && !l.advanced:
 		// Slack desktop's "Sign in to Another Workspace": the page opens in
@@ -302,7 +338,7 @@ func loginWriteClipboard(gtx layout.Context, s string) {
 // sign-in screen only (a link never replaces a live session, see
 // SignInWithLink).
 func (a *App) loginWindowFocused() {
-	if l := a.login; l != nil && !l.busy {
+	if l := a.login; l != nil && !l.busy && (!l.adding || l.waiting) {
 		l.clipAsk = true
 		a.Invalidate()
 	}
@@ -328,7 +364,7 @@ func (a *App) loginClipboard(gtx layout.Context) {
 			break
 		}
 		s, ok := readPaste(e)
-		if !ok || l.busy {
+		if !ok || l.busy || l.switching {
 			continue
 		}
 		a.loginTake(gtx, slack.ClassifyPaste(s, strings.TrimSpace(l.workspace.Text())), nil)
@@ -343,7 +379,7 @@ func (a *App) loginClipboard(gtx layout.Context) {
 // the card. in.Link set: desktop-style sign-in with that link.
 func (a *App) startLogin(in slack.SignInInput) {
 	l := a.login
-	if l == nil || l.busy || a.opts.Login == nil {
+	if l == nil || l.busy || l.switching || a.opts.Login == nil {
 		return
 	}
 	l.busy, l.busyLink, l.err = true, in.Link != "", ""
@@ -392,6 +428,14 @@ func (a *App) startLogin(in slack.SignInInput) {
 // first (or pastes the link on the sign-in screen).
 func (a *App) SignInWithLink(link string) {
 	a.Post(func() {
+		if a.login != nil && a.login.adding && !a.login.waiting {
+			// the session is ended for this card, so a link from outside, one
+			// the user didn't ask for, would replace it with another account.
+			// After Open Slack sign-in (waiting) the link is the answer to it.
+			log.Printf("sign-in: a sign-in link came from outside Clack while adding a workspace; not used")
+			a.Toast("Clack got a Slack sign-in link while you were adding a workspace. Paste it into the field to use it.")
+			return
+		}
 		if a.login == nil {
 			log.Printf("sign-in: a sign-in link came from outside Clack while signed in; not used")
 			a.Toast("Clack got a Slack sign-in link, but you're already signed in. To use it, sign out, then open or paste the link again.")

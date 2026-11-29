@@ -37,7 +37,7 @@ Status:
 
 | surface | members | used by plugins | present (used) | differs (used) | missing |
 |---|---:|---:|---:|---:|---:|
-| TautAPI | 198 | 142 | 133 | 9 | 0 |
+| TautAPI | 198 | 142 | 131 | 11 | 0 |
 | SlickAPI | 119 | 90 | 80 | 10 | 0 (1, `redux.thunkNames`, fixed here) |
 | Slack thunks the plugins name | 46 | 46 | 38 (29 Clack defines, 9 its UI dispatches) | 1 | 7 (9 before this branch) |
 
@@ -133,6 +133,25 @@ the dummy request doesn't answer identical calls for its retry window
 All of them run over internal/fakeslack, which can now answer a hook with any
 status, headers and body (`fakeslack.Reply`, internal/fakeslack/fakeslack.go:1398),
 in flake-check's `plugin-api` job.
+
+## Accounts (api.accounts)
+
+Clack's `accounts` (internal/taut/accounts.go) keeps saved accounts in the
+secret store as Clack creds. The plugin sees only the view: Taut's fields plus
+`key`, with `clackCreds` (the token, `d` cookie and rotated cookies) never
+leaving Go.
+
+An account's key is `ENTERPRISE/TEAM/USER` on Grid and `TEAM/USER` otherwise,
+the workspace store's key. An entry without a team or user ID is kept under
+`unkeyed/<hash of its creds>`, so the token never shows in a key. Entries
+saved under older keys are rekeyed when loaded.
+
+`accountRef` in 05_slack.js sends a list entry by its `key` (or `userId` when
+there is no key) and a string as it is. Go then resolves the argument in this
+order (`resolveAccount`): an exact key, else a bare user ID that exactly one
+saved account has. Two saved accounts with the same user ID (Grid users can
+share one across workspaces) make the bare ID an error, so a plugin should pass
+the key it got from `list`.
 
 ## The tables
 
@@ -230,11 +249,11 @@ in flake-check's `plugin-api` job.
 | 1 (1) | `RateLimit` | class | `(key: string, options: RateLimitOptions): RateLimit` | present |  |
 | 1 (1) | `SharedStore` | class | `<T>(key: string, initial: T): BoundSharedStore<T>` | present |  |
 | 1 (1) | `accounts.addAccount` | async fn | `(): Promise<void>` | present |  |
-| 1 (1) | `accounts.captureCurrent` | async fn | `(): Promise<StoredAccount \| null>` | present |  |
-| 1 (1) | `accounts.forget` | async fn | `(userId: string): Promise<void>` | present |  |
-| 1 (1) | `accounts.list` | async fn | `(): Promise<StoredAccount[]>` | present |  |
+| 1 (1) | `accounts.captureCurrent` | async fn | `(): Promise<StoredAccount \| null>` | present | returns the list entry (with `key`, no `clackCreds`), or null when the session has no user ID or token (accounts.go `captureCurrent`) |
+| 1 (1) | `accounts.forget` | async fn | `(userId: string): Promise<void>` | differs | takes a list `key` or a bare user ID; a bare ID that more than one saved account has is an error, so Grid users sharing an ID need the key; nothing saved under it is a no-op (accounts.go `resolveAccount`, 05_slack.js `accountRef`) |
+| 1 (1) | `accounts.list` | async fn | `(): Promise<StoredAccount[]>` | present | entries are Taut's fields plus `key`, sorted by key; `clackCreds` is left out (accounts.go `viewOf`) |
 | 1 (1) | `accounts.supported` | value | `boolean` | present |  |
-| 1 (1) | `accounts.switchTo` | async fn | `(userId: string): Promise<void>` | present |  |
+| 1 (1) | `accounts.switchTo` | async fn | `(userId: string): Promise<void>` | differs | same key or user ID rules as `forget`, and it errors when no usable account matches; then it checks the account is still signed in, captures the current session, and hands the creds to the app's switch hook, or errors with "not supported here" without one (accounts.go `switchTo`) |
 | 1 (1) | `blocks.mapRichTextElements` | fn | `(blocks: Block[], map: (element: RichTextElement, context: RichTextElementContext) => R…` | present |  |
 | 1 (1) | `blocks.mapRichTextSections` | fn | `(blocks: Block[], map: (elements: RichTextElement[], context: RichTextSectionContext) =…` | present |  |
 | 1 (1) | `channels.makeChannelObject` | fn | `(channel: { id: string; name: string; isPrivate?: boolean \| undefined; isMember?: boole…` | present |  |
