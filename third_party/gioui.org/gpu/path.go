@@ -104,7 +104,7 @@ type FBO struct {
 
 // fboIdleFrames is how long a texture may stay much bigger than needed, or
 // unused, before it is made again to size or let go (Clack patch 40).
-const fboIdleFrames = 60
+const fboIdleFrames = 12
 
 type pathData struct {
 	ncurves int

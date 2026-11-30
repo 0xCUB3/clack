@@ -435,6 +435,9 @@ func (b *backgroundSessions) startOne(acc workspaces.Account) {
 	}
 
 	s := b.deps.Build(c)
+	if s.svc != nil {
+		s.svc.SetBackgroundMode(true)
+	}
 	if err := b.deps.Pool.Park(s, false); err != nil {
 		b.claims.release(key)
 		b.setState(st, BGFailed, "couldn't keep it in the background: "+err.Error())
@@ -564,6 +567,9 @@ func (b *backgroundSessions) prepareRetry(st *BackgroundStatus, key string) (ses
 		return session{}, false
 	}
 	s := b.deps.Build(c)
+	if s.svc != nil {
+		s.svc.SetBackgroundMode(true)
+	}
 	if err := b.deps.Pool.Park(s, false); err != nil {
 		b.claims.release(key)
 		b.setState(st, BGFailed, "couldn't keep it in the background: "+err.Error())

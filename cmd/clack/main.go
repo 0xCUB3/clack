@@ -323,6 +323,7 @@ func main() {
 	applog.Mark("single-instance", "")
 	// The image cache's disk tier is the signed-in account's (build sets it).
 	images := imgcache.New(imgcache.PublicFetch, "", nil)
+	images.SetLimit(32 << 20)
 	croot := cacheRoot(cfg)
 	go store.PurgeOldVersions(croot) // Slack's store_out_of_date: older layouts go
 	// The saved workspaces and the live account (accounts.go). creds.json is

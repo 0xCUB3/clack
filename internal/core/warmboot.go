@@ -173,7 +173,8 @@ func (a *App) loadWarm(cacheBase <-chan struct{}) {
 		a.loadExpandables(team, user)
 	}()
 	var d *store.BootData
-	if !noWarmBoot {
+	skipWarm := noWarmBoot || a.bgMode.Load()
+	if !skipWarm {
 		d = a.S.ReadBootData(team, user)
 		a.loadHeaders(team, user)
 	} else {
@@ -182,9 +183,11 @@ func (a *App) loadWarm(cacheBase <-chan struct{}) {
 	<-cacheBase // the users, prefs and experiments the snapshot reads
 	<-exp
 	switch {
-	case noWarmBoot:
-		a.FirstFrameDone() // a cold start: nothing to hold meta.json's rest for
-		applog.Mark("cache-read", "cold: CLACK_NO_WARM_BOOT")
+	case skipWarm:
+		a.FirstFrameDone() // a cold/background start: nothing to hold meta.json's rest for
+		if noWarmBoot {
+			applog.Mark("cache-read", "cold: CLACK_NO_WARM_BOOT")
+		}
 		return
 	case d == nil:
 		a.FirstFrameDone()

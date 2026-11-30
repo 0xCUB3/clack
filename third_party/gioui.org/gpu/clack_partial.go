@@ -658,7 +658,21 @@ type ClackFrameReleaser interface {
 
 // ClackReleaseFrames implements ClackFrameReleaser: for a window that draws
 // nothing for now (hidden, minimized, occluded), with its context current.
-func (g *gpu) ClackReleaseFrames() { g.partialRelease() }
+// In addition to partial-frame textures, it releases idle stencil/intersection
+// atlases, opacity layer FBOs, and cached image textures so an idle or hidden
+// window gives GPU memory back to the OS; they recreate on the next frame.
+func (g *gpu) ClackReleaseFrames() {
+	g.partialRelease()
+	if g.renderer != nil {
+		g.renderer.pather.stenciler.fbos.delete(g.ctx, 0)
+		g.renderer.pather.stenciler.intersections.delete(g.ctx, 0)
+		g.renderer.layerFBOs.delete(g.ctx, 0)
+	}
+	if g.cache != nil {
+		g.cache.release()
+		g.cache = newTextureCache()
+	}
+}
 
 // partialRelease drops what partial frames keep: frames are drawn whole,
 // as Gio does.

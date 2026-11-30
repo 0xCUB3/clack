@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/some-du6e/clack/internal/core"
@@ -26,7 +27,23 @@ func init() { startTrim = trimMemory }
 // heap, under its own cap (internal/jsrt/wasmmem.go; it used to be a Go
 // slice, and a few hundred MB of it brought a long session to this limit).
 // GOMEMLIMIT, when set, wins.
-const memoryLimit = 768 << 20
+const memoryLimit = 512 << 20
+
+// defaultGCPercent trims idle and working Go heap overhead compared to the
+// default GOGC=100 while staying light on CPU. GOGC, when set, wins.
+const defaultGCPercent = 60
+
+var trimStarted atomic.Bool
+
+// requestMemoryTrim schedules a coalesced quiet-time heap trim after a large
+// cache drop (such as demoting a workspace to background mode). It is a no-op
+// until trimMemory has started (matching core.AfterEvict / AfterMembersEvict).
+func requestMemoryTrim() {
+	if !trimStarted.Load() {
+		return
+	}
+	time.AfterFunc(2*time.Second, freeOS.request)
+}
 
 // evictCollect: a cache pass that let this many messages go is collected
 // at once (core.AfterEvict); about 30 MB of documents, rows and plugin
@@ -60,9 +77,13 @@ func trimMemory() {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(memoryLimit)
 	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(defaultGCPercent)
+	}
 	if os.Getenv("CLACK_NOTRIM") != "" {
 		return
 	}
+	trimStarted.Store(true)
 	// a message cache pass that let many messages go: collect once the
 	// lists have dropped their rows too (a frame or two), so the memory
 	// goes back now; the loop below would wait for a minute without a
@@ -101,12 +122,12 @@ func trimMemory() {
 			if n != cycles {
 				cycles, lastGC = n, time.Now()
 			}
-			// what's live is about half the goal the last collection set
-			// (GOGC 100): far more than that allocated, with no collection
+			// what's live is roughly 5/8 of the goal at GOGC=60 (or half at
+			// GOGC=100): far more than that allocated, with no collection
 			// in a minute, is mostly garbage nothing will collect soon while
 			// the window idles (a message cache pass let go of 200 MB)
-			garbage := heap > goal/2+64<<20 && time.Since(lastGC) > time.Minute
-			if free > 16<<20 || garbage {
+			garbage := heap > goal*5/8+32<<20 && time.Since(lastGC) > time.Minute
+			if free > 8<<20 || garbage {
 				freeOS.request()
 			}
 		}

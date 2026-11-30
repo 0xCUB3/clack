@@ -327,28 +327,36 @@ func prefMemberName(u *slack.User, realNames bool) string {
 // filterNames builds FilterNames for the snapshot: the sidebar's
 // candidates (every conversation a section holds) and the closed DMs.
 func (a *App) filterNames(convs []Conv, secs []Section, counts map[string]Count) FilterNames {
-	n := FilterNames{Names: map[string]string{}, Members: map[string][]string{}, ClosedNames: map[string]string{},
-		ClosedMembers: map[string][]string{}, LastRead: map[string]string{}}
+	n := FilterNames{
+		Names:         make(map[string]string, len(convs)),
+		Members:       map[string][]string{},
+		ClosedNames:   map[string]string{},
+		ClosedMembers: map[string][]string{},
+		LastRead:      make(map[string]string, len(counts)),
+	}
+	mpdmNaming := a.experiment("mpdm_naming") == "on"
+	scMpdmNaming := a.experiment("sc_mpdm_naming") == "on"
 	a.S.RLock()
 	realNames := a.S.Prefs.DisplayRealNames
 	self := a.S.Self.ID
-	a.S.RUnlock()
+	usersMap := a.S.Users
+	convsMap := a.S.Convs
 	// resolveMemberName: nothing when unknown. Raw: the listed DMs' people
 	// are read through getMemberById by the snapshot (sidebarUsers), and
 	// /HdK reads closed DMs' with fetchIfMissing false, only while the
-	// filter has text; a raw read neither records a hit nor asks
+	// filter has text; a raw read neither records a hit nor asks.
 	member := func(id string) string {
-		u, ok := a.S.RawUser(id)
-		if !ok {
+		u := usersMap[id]
+		if u == nil {
 			return ""
 		}
-		if n := prefMemberName(u, realNames); n != id {
-			return n
+		if name := prefMemberName(u, realNames); name != id {
+			return name
 		}
 		return ""
 	}
-	others := func(c Conv) []string {
-		var out []string
+	others := func(c *Conv) []string {
+		out := make([]string, 0, len(c.Members))
 		for _, m := range c.Members {
 			if m == self {
 				continue
@@ -357,14 +365,16 @@ func (a *App) filterNames(convs []Conv, secs []Section, counts map[string]Count)
 				out = append(out, name)
 			}
 		}
-		qjubSortStrings(out)
+		if len(out) > 1 {
+			qjubSortStrings(out)
+		}
 		return out
 	}
-	byID := make(map[string]Conv, len(convs))
-	for _, c := range convs {
-		byID[c.ID] = c
+	byID := make(map[string]int, len(convs))
+	for i := range convs {
+		byID[convs[i].ID] = i
 	}
-	inSection := map[string]bool{}
+	inSection := make(map[string]bool, len(convs))
 	for _, s := range secs {
 		for _, id := range s.All {
 			inSection[id] = true
@@ -373,11 +383,13 @@ func (a *App) filterNames(convs []Conv, secs []Section, counts map[string]Count)
 			inSection[id] = true
 		}
 	}
+	var closedCandidates []int
 	for id := range inSection {
-		c, ok := byID[id]
+		idx, ok := byID[id]
 		if !ok {
 			continue
 		}
+		c := &convs[idx]
 		switch c.Kind {
 		case "im":
 			n.Names[id] = member(c.User)
@@ -385,29 +397,39 @@ func (a *App) filterNames(convs []Conv, secs []Section, counts map[string]Count)
 			ms := others(c)
 			n.Members[id] = ms
 			joined := strings.Join(ms, ",")
-			if custom, ok := a.MpdmCustomName(id); ok {
-				joined = custom + " " + joined
+			if mpdmNaming {
+				if raw := convsMap[id]; raw != nil && raw.IsMPIM && raw.Name != "" && raw.HasCustomMpdmName() && (!raw.IsExtShared || scMpdmNaming) {
+					joined = raw.Name + " " + joined
+				}
 			}
 			n.Names[id] = joined
 		default:
 			n.Names[id] = c.Name
 		}
 	}
-	for _, c := range convs {
-		if (c.Kind != "im" && c.Kind != "mpim") || inSection[c.ID] || !a.closedDM(c.ID) {
+	for i := range convs {
+		c := &convs[i]
+		if (c.Kind == "im" || c.Kind == "mpim") && !inSection[c.ID] {
+			closedCandidates = append(closedCandidates, i)
+		}
+	}
+	a.S.RUnlock()
+	for _, idx := range closedCandidates {
+		c := &convs[idx]
+		if !a.closedDM(c.ID) {
 			continue
 		}
 		n.Closed = append(n.Closed, c.ID)
+		a.S.RLock()
 		if c.Kind == "im" {
 			if name := member(c.User); name != "" {
 				n.ClosedNames[c.ID] = name
 			}
-			continue
-		}
-		if ms := others(c); len(ms) > 0 {
+		} else if ms := others(c); len(ms) > 0 {
 			n.ClosedMembers[c.ID] = ms
 			n.ClosedNames[c.ID] = strings.Join(ms, ",")
 		}
+		a.S.RUnlock()
 	}
 	for id, cnt := range counts {
 		if cnt.LastRead != "" {

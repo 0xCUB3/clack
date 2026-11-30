@@ -1057,6 +1057,9 @@ func (p *accountPool) park(s session, fresh bool) error {
 	e := &pooledSession{key: key, name: name, s: s}
 	p.entries[key] = e
 	s.c.PersistSession(p.persistFn(e))
+	if s.svc != nil {
+		s.svc.SetBackgroundMode(true)
+	}
 	return nil
 }
 
@@ -1106,13 +1109,14 @@ func (p *accountPool) Promote(key string, cur session) (session, uint64, error) 
 	e.s.c.FlushSession()
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if live != nil {
 		if err := h.ws.Upsert(live.SessionCreds(), acct.name); err != nil {
+			h.mu.Unlock()
 			return session{}, 0, fmt.Errorf("saving %s before switching: %w", acct.name, err)
 		}
 	}
 	if err := writeActive(h.credsPath, h.ws, e.s.c.SessionCreds(), e.name); err != nil {
+		h.mu.Unlock()
 		return session{}, 0, err
 	}
 	delete(p.entries, key)
@@ -1123,8 +1127,17 @@ func (p *accountPool) Promote(key string, cur session) (session, uint64, error) 
 	}
 	h.live, h.acct = e.s.c, workspaceRef{key: key, name: e.name}
 	h.gen++
+	gen := h.gen
 	e.s.c.PersistSession(h.persist(e.s.c))
-	return e.s, h.gen, nil
+	h.mu.Unlock()
+	if e.s.svc != nil {
+		e.s.svc.SetBackgroundMode(false)
+	}
+	if live != nil && cur.svc != nil {
+		cur.svc.SetBackgroundMode(true)
+		requestMemoryTrim()
+	}
+	return e.s, gen, nil
 }
 
 // Forget signs out a background account. The record names the account

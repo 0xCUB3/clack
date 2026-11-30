@@ -43,12 +43,14 @@ func restKey(key string) bool {
 // from there to the end. A file without the layout key is read whole by
 // base. Errors leave the caller to discard what the part read.
 type metaDecoder struct {
-	dec     *json.Decoder
-	d       *diskCache
-	user    func(*slack.User)
-	layout  int
-	pending string // the restKey base stopped at ("": base read to the end)
-	done    bool   // the closing brace was read
+	dec         *json.Decoder
+	d           *diskCache
+	user        func(*slack.User)
+	layout      int
+	pending     string // the restKey base stopped at ("": base read to the end)
+	done        bool   // the closing brace was read
+	skipRest    bool   // skip restKey values instead of decoding them (LoadCacheBaseOnly)
+	skippedRest bool   // true if any restKey was skipped in base()
 }
 
 func newMetaDecoder(r io.Reader, d *diskCache, user func(*slack.User)) *metaDecoder {
@@ -66,9 +68,19 @@ func (m *metaDecoder) base() error {
 			return err
 		}
 		key, _ := tok.(string)
-		if m.layout >= metaLayout && restKey(key) {
-			m.pending = key // its value is the next token: rest decodes it
-			return nil
+		if restKey(key) {
+			if m.layout >= metaLayout {
+				m.pending = key // its value is the next token: rest decodes it
+				return nil
+			}
+			if m.skipRest {
+				var skip json.RawMessage
+				if err := m.dec.Decode(&skip); err != nil {
+					return err
+				}
+				m.skippedRest = true
+				continue
+			}
 		}
 		if err := m.value(key); err != nil {
 			return err
@@ -170,6 +182,47 @@ func readDiskCache(r io.Reader, d *diskCache, user func(*slack.User)) error {
 		return err
 	}
 	return m.rest()
+}
+
+// readDiskCacheRest decodes only the restKey entries (emoji, emoji_packed,
+// emoji_at, usergroups) from meta.json, skipping all base keys without
+// allocating user records.
+func readDiskCacheRest(r io.Reader, d *diskCache) error {
+	dec := json.NewDecoder(r)
+	if err := expectDelim(dec, '{'); err != nil {
+		return err
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := tok.(string)
+		switch key {
+		case "emoji":
+			if err := dec.Decode(&d.Emoji); err != nil {
+				return err
+			}
+		case "emoji_packed":
+			if err := dec.Decode(&d.EmojiPacked); err != nil {
+				return err
+			}
+		case "emoji_at":
+			if err := dec.Decode(&d.EmojiAt); err != nil {
+				return err
+			}
+		case "usergroups":
+			if err := dec.Decode(&d.Usergroups); err != nil {
+				return err
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return err
+			}
+		}
+	}
+	return expectDelim(dec, '}')
 }
 
 func expectDelim(dec *json.Decoder, want json.Delim) error {

@@ -123,6 +123,15 @@ func (c *fileCache) sweep(cutoff time.Time) {
 	}
 }
 
+// clear drops every cached download (used when a workspace moves to the background).
+func (c *fileCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order.Init()
+	c.items = map[string]*list.Element{}
+	c.size = 0
+}
+
 func newFileCache(max int) *fileCache {
 	return &fileCache{max: max, order: list.New(), items: map[string]*list.Element{}}
 }

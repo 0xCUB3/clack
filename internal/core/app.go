@@ -59,6 +59,16 @@ type App struct {
 	// released: Release ran (perapp.go); the App is done
 	released atomic.Bool
 
+	// bgMode: true while this session is parked as a background workspace.
+	// Background sessions skip loading custom emoji, usergroup payloads,
+	// warm snapshots, and message prefetching, and release them when demoted
+	// so each background workspace stays lightweight while still delivering
+	// notifications, unread counts, and switcher metadata.
+	bgMode      atomic.Bool
+	bgHydrateMu sync.Mutex
+	bgBootDone  bool
+	bgHydrated  bool
+
 	docs docState // what message Docs read, as the last events left it (msg_refs.go)
 
 	thrUnread threadsMarkedUnread // ThreadsMarkedUnread (message_menu.go)
@@ -550,6 +560,96 @@ func (a *App) StopTraffic() {
 // SignedOut reports whether the session ended (see Event "auth_failed").
 func (a *App) SignedOut() bool { return a.C.SignedOut() }
 
+// IsBackgroundMode reports whether this App is currently in lean background mode.
+func (a *App) IsBackgroundMode() bool { return a.bgMode.Load() }
+
+// SetBackgroundMode toggles lean background mode for parked workspaces.
+// When set before Boot, Boot skips loading custom emoji, full usergroup
+// records, warm-boot snapshots, and message prefetching while keeping all
+// conversation, count, pref, user, and realtime state needed for background
+// notifications and badges. When set after Boot, demoting trims foreground-only
+// caches immediately, and promoting hydrates them asynchronously from disk and
+// Slack.
+func (a *App) SetBackgroundMode(on bool) {
+	a.bgMode.Store(on)
+	a.bgHydrateMu.Lock()
+	if !a.bgBootDone {
+		a.bgHydrateMu.Unlock()
+		return
+	}
+	if on {
+		a.bgHydrated = false
+		a.bgHydrateMu.Unlock()
+		a.trimForBackground()
+		return
+	}
+	if a.bgHydrated {
+		a.bgHydrateMu.Unlock()
+		return
+	}
+	a.bgHydrated = true
+	a.bgHydrateMu.Unlock()
+	a.saves.Add(1)
+	go a.hydrateForegroundAsync()
+}
+
+func (a *App) trimForBackground() {
+	a.S.TrimForBackground()
+	a.files.clear()
+	a.mu.Lock()
+	a.watchCh = ""
+	a.watchTh = nil
+	a.mu.Unlock()
+}
+
+func (a *App) hydrateForegroundAsync() {
+	defer a.saves.Done()
+	if a.bg.Err() != nil || a.bgMode.Load() || a.C.SignedOut() {
+		return
+	}
+	a.S.LoadCacheRest()
+	if a.bg.Err() != nil || a.bgMode.Load() || a.C.SignedOut() {
+		if a.bgMode.Load() {
+			a.trimForBackground()
+		}
+		return
+	}
+	if a.S.CustomEmoji.Len() == 0 || a.S.EmojiPartial() {
+		_ = a.loadEmoji(a.bg)
+	} else if a.S.EmojiAge() > EmojiMaxAge {
+		a.later(10*time.Second, func() {
+			if !a.bgMode.Load() {
+				_ = a.loadEmoji(a.bg)
+			}
+		})
+	}
+	if a.bg.Err() != nil || a.bgMode.Load() || a.C.SignedOut() {
+		if a.bgMode.Load() {
+			a.trimForBackground()
+		}
+		return
+	}
+	a.emit(Event{Type: "names"})
+	go func() {
+		if !a.bgMode.Load() {
+			_ = a.loadUsergroups(a.bg)
+		}
+	}()
+	go func() {
+		if !a.bgMode.Load() {
+			_ = a.LoadClientExtras(a.bg)
+		}
+	}()
+	go a.prefetch(a.bg)
+	go a.MaybeLoadRecents(a.bg)
+	go func() {
+		if !a.bgMode.Load() {
+			_ = a.FetchFileCollections(a.bg)
+		}
+	}()
+	go a.LoadEmojiPermissions(a.bg)
+}
+
 // Ready is closed when Boot finished (successfully or not).
 func (a *App) Ready() <-chan struct{} { return a.ready }
 
@@ -684,12 +784,18 @@ func (a *App) boot(ctx context.Context) error {
 	// the UI asked for that (DeferCacheRest), as Slack loads custom emoji
 	// after its first render. The steps that depend on it wait for the
 	// part they read.
+	bgBootLean := a.bgMode.Load()
 	cacheBase, cacheDone := make(chan struct{}), make(chan struct{})
 	var tCache time.Duration
 	go func() {
 		s := time.Now()
 		store.SetCacheLoadLog(func(line string) { applog.Debugf("%s", line) })
-		rest := a.S.LoadCacheBase()
+		var rest func()
+		if bgBootLean {
+			a.S.LoadCacheBaseOnly()
+		} else {
+			rest = a.S.LoadCacheBase()
+		}
 		a.notePrefsInstalled()           // the cached prefs (msg_refs.go)
 		a.installCachedExperiments()     // Slack's persisted experiments store (experiments.go)
 		a.installCachedEnterprisePrefs() // Slack's persisted enterprisePrefs store (enterprise_prefs.go)
@@ -953,20 +1059,35 @@ func (a *App) boot(ctx context.Context) error {
 	// Custom emoji (65k on Hack Club, ~7 MB of JSON): from meta.json when
 	// it has them (emoji_changed keeps a running session current, and a
 	// stale map refreshes after startup), else fetched in the batch:
-	// messages draw them as images from their first frame.
-	step("emoji", func() error {
-		<-cacheDone
-		if a.S.CustomEmoji.Len() == 0 || a.S.EmojiPartial() { // none, or the boot data's few only
-			return a.loadEmoji(ctx)
-		}
-		if a.S.EmojiAge() > EmojiMaxAge {
-			a.later(10*time.Second, func() { _ = a.loadEmoji(a.bg) })
-		}
-		return nil
-	})
-	a.later(5*time.Second, func() { _ = a.loadUsergroups(a.bg) }) // cosmetic; cached on disk after the first run
-	// client.extras: the message menu's Report to Slack (message_menu.go)
-	a.later(5*time.Second, func() { _ = a.LoadClientExtras(a.bg) })
+	// messages draw them as images from their first frame. Background
+	// workspaces skip these until promoted to the foreground.
+	if !bgBootLean {
+		step("emoji", func() error {
+			<-cacheDone
+			if a.S.CustomEmoji.Len() == 0 || a.S.EmojiPartial() { // none, or the boot data's few only
+				return a.loadEmoji(ctx)
+			}
+			if a.S.EmojiAge() > EmojiMaxAge {
+				a.later(10*time.Second, func() {
+					if !a.bgMode.Load() {
+						_ = a.loadEmoji(a.bg)
+					}
+				})
+			}
+			return nil
+		})
+		a.later(5*time.Second, func() {
+			if !a.bgMode.Load() {
+				_ = a.loadUsergroups(a.bg)
+			}
+		}) // cosmetic; cached on disk after the first run
+		// client.extras: the message menu's Report to Slack (message_menu.go)
+		a.later(5*time.Second, func() {
+			if !a.bgMode.Load() {
+				_ = a.LoadClientExtras(a.bg)
+			}
+		})
+	}
 	wg.Wait()
 	<-a.warm.done
 	defer a.warmDone() // Boot's answers (or a failed Boot's store) replaced the boot data's sidebar
@@ -1004,7 +1125,6 @@ func (a *App) boot(ctx context.Context) error {
 	go a.evictLoop(a.bg)             // Slack's message cache budget (evict.go)
 	go a.codeChannelCloserLoop(a.bg) // code_channels_auto_close (codechannel_close.go)
 	go a.pump()
-	go a.prefetch(a.bg)
 	go a.membersLoop(a.bg)  // the members cache's pass (members.go)
 	a.memberFreshBootDone() // unpauseRefetchAfterBoot (member_fresh.go)
 	if a.C.Creds.EnterpriseID != "" {
@@ -1012,17 +1132,37 @@ func (a *App) boot(ctx context.Context) error {
 	}
 	// everything boot fetched is in: plugins' state mirror re-reads it
 	a.emit(Event{Type: "booted"})
-	// recent searches and places (maybeLoadRecentsPrefs, search_recents.go)
-	go a.MaybeLoadRecents(a.bg)
-	// fetchedDeferredMessagingClientData's maybeFetchCollections (boot-
-	// render): the file collections, so the
-	// canvas and list headers' section buttons know them
-	go func() { _ = a.FetchFileCollections(a.bg) }()
-	// maybeFetchClientPermissions (AcSl, at boot): the custom emoji group,
-	// so the first emoji picker draws the pack call to action from its
-	// first frame instead of moving its list down under the pointer when
-	// the pack read learns it (emoji_packs.go)
-	go a.LoadEmojiPermissions(a.bg)
+	a.bgHydrateMu.Lock()
+	a.bgBootDone = true
+	wantTrim := a.bgMode.Load()
+	wantHydrate := false
+	if !wantTrim {
+		a.bgHydrated = true
+		wantHydrate = bgBootLean
+	}
+	a.bgHydrateMu.Unlock()
+	switch {
+	case wantTrim:
+		if !bgBootLean {
+			a.trimForBackground()
+		}
+	case wantHydrate:
+		a.saves.Add(1)
+		go a.hydrateForegroundAsync()
+	default:
+		go a.prefetch(a.bg)
+		// recent searches and places (maybeLoadRecentsPrefs, search_recents.go)
+		go a.MaybeLoadRecents(a.bg)
+		// fetchedDeferredMessagingClientData's maybeFetchCollections (boot-
+		// render): the file collections, so the
+		// canvas and list headers' section buttons know them
+		go func() { _ = a.FetchFileCollections(a.bg) }()
+		// maybeFetchClientPermissions (AcSl, at boot): the custom emoji group,
+		// so the first emoji picker draws the pack call to action from its
+		// first frame instead of moving its list down under the pointer when
+		// the pack read learns it (emoji_packs.go)
+		go a.LoadEmojiPermissions(a.bg)
+	}
 	// The warm boot's files from this session's fresh state, once
 	// startup's work is done, then with the metadata cache every 5
 	// minutes, and at Close.

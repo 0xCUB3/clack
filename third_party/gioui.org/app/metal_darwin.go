@@ -47,6 +47,12 @@ static void setupLayer(CFTypeRef layerRef, CFTypeRef devRef) {
 		layer.device = dev;
 		// Package gpu assumes an sRGB-encoded framebuffer.
 		layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+		if (@available(macOS 10.13.2, iOS 11.0, *)) {
+			// Double-buffer instead of Apple's default 3 drawables: Clack
+			// waits for each frame to be scheduled before presenting, so a
+			// third swapchain drawable is unused and costs ~56 MB on 5K displays.
+			layer.maximumDrawableCount = 2;
+		}
 		if (@available(iOS 11.0, *)) {
 			// Clack patch (CLACK_PATCHES.md §32): nextDrawable waits a second
 			// at most (CAMetalLayer's default) and gives nil when no drawable

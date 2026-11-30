@@ -1032,6 +1032,20 @@ func AvatarURL(u *slack.User, size int, viewerTeam string) string {
 	if p.Image48 != "" {
 		return p.Image48
 	}
+	switch size {
+	case 24:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-24.png"
+	case 32:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-32.png"
+	case 48:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-48.png"
+	case 72:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-72.png"
+	case 192:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-192.png"
+	case 512:
+		return "https://a.slack-edge.com/80588/img/avatars/ava_0001-512.png"
+	}
 	return "https://a.slack-edge.com/80588/img/avatars/ava_0001-" + strconv.Itoa(size) + ".png"
 }
 
@@ -2768,6 +2782,94 @@ func (s *Store) LoadCacheBase() (rest func()) {
 				time.Since(t1).Round(time.Millisecond)))
 		}
 	}
+}
+
+// LoadCacheBaseOnly reads and installs only the base part of meta.json
+// (users, prefs, channel names, bots, experiments) and closes the file
+// immediately. Custom emoji and user groups are skipped, and cachePending
+// stays set when any rest section was skipped so SaveCache never overwrites
+// meta.json without them until LoadCacheRest runs (used by background
+// workspaces).
+func (s *Store) LoadCacheBaseOnly() bool {
+	if s.cacheDir == "" || s.dropped.Load() {
+		return false
+	}
+	f, err := os.Open(filepath.Join(s.cacheDir, "meta.json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var d diskCache
+	var users []*slack.User
+	m := newMetaDecoder(bufio.NewReaderSize(f, 64<<10), &d, func(u *slack.User) { users = append(users, u) })
+	m.skipRest = true
+	if err := m.base(); err != nil {
+		return false
+	}
+	if !m.done || m.skippedRest {
+		s.cachePending.Store(true)
+	}
+	s.installCacheBase(&d, users)
+	return true
+}
+
+// LoadCacheRest reads and installs the custom emoji and user groups from
+// meta.json when a background workspace is promoted to the foreground (or
+// after TrimForBackground). Clears cachePending when done so subsequent
+// SaveCache calls can write normally.
+func (s *Store) LoadCacheRest() bool {
+	defer s.cachePending.Store(false)
+	if s.cacheDir == "" || s.dropped.Load() {
+		return false
+	}
+	f, err := os.Open(filepath.Join(s.cacheDir, "meta.json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var d diskCache
+	if err := readDiskCacheRest(bufio.NewReaderSize(f, 64<<10), &d); err != nil {
+		return false
+	}
+	if s.dropped.Load() {
+		return false
+	}
+	s.installCacheRest(&d)
+	return true
+}
+
+// TrimForBackground releases heavy foreground-only caches (loaded channel
+// timelines, windows, threads, fetched messages, custom emoji, full usergroup
+// records) while preserving everything needed for background notifications,
+// badges, switcher metadata, and realtime events (conversations, counts,
+// sections, prefs, users, bots, usergroup handles). Marks cachePending so
+// SaveCache will not overwrite meta.json with empty emoji/groups.
+func (s *Store) TrimForBackground() {
+	s.cachePending.Store(true)
+	// Wait for any in-flight SaveCache to finish reading emoji/groups before clearing.
+	s.saveMu.Lock()
+	s.saveMu.Unlock()
+
+	s.mu.Lock()
+	s.timelines = map[string]*Timeline{}
+	s.windows = nil
+	s.windowHolds = nil
+	s.threads = map[string][]slack.Message{}
+	s.threadHist = nil
+	s.fetched = nil
+	s.fetchedBy = nil
+	s.fetchedUse = nil
+	s.fetchedQ = nil
+	s.fetchedSize = 0
+	s.hits = nil
+	s.Groups = nil
+	s.groupUsers = nil
+	s.groupChannels = nil
+	s.groupsLoaded = false
+	s.mu.Unlock()
+
+	s.CustomEmoji.Set(nil)
+	s.emojiPartial.Store(false)
 }
 
 // cacheLoadLog hears LoadCacheBase's timing line (core logs it as a debug
