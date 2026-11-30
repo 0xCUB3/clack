@@ -582,7 +582,8 @@ func (w *window) Configure(options []Option) {
 	w.config.trafficLight = cnf.trafficLight
 	w.titlebarHidden = cnf.Decorated && cnf.hiddenTitleBar
 
-	mask := C.getWindowStyleMask(window)
+	origMask := C.getWindowStyleMask(window)
+	mask := origMask
 	fullscreen := mask&C.NSWindowStyleMaskFullScreen != 0
 	// Clack patch (CLACK_PATCHES.md §25): the size limits hold in every
 	// mode (they were only set for Windowed, so a window opened maximized
@@ -677,7 +678,9 @@ func (w *window) Configure(options []Option) {
 	}
 	C.setWindowTitlebarAppearsTransparent(window, barTrans)
 	C.setWindowTitleVisibility(window, titleVis)
-	C.setWindowStyleMask(window, mask)
+	if mask != origMask {
+		C.setWindowStyleMask(window, mask)
+	}
 	C.setWindowStandardButtonHidden(window, C.NSWindowCloseButton, buttonsHidden)
 	C.setWindowStandardButtonHidden(window, C.NSWindowMiniaturizeButton, buttonsHidden)
 	C.setWindowStandardButtonHidden(window, C.NSWindowZoomButton, buttonsHidden)
@@ -691,6 +694,7 @@ func (w *window) Configure(options []Option) {
 	// When toggling the titlebar, the layer doesn't update its frame
 	// until the next resize. Force it.
 	C.resetLayerFrame(w.view)
+	windowReapplyCursor(w.cursor)
 }
 
 // boolInt is b as a C int (Clack patch, CLACK_PATCHES.md §24).
@@ -1199,9 +1203,15 @@ func gio_onWindowMove(h C.uintptr_t) {
 //export gio_onFocus
 func gio_onFocus(h C.uintptr_t, focus C.int) {
 	w := windowFor(h)
-	w.SetCursor(w.cursor)
+	windowReapplyCursor(w.cursor)
 	w.config.Focused = focus == 1
 	w.ProcessEvent(ConfigEvent{Config: w.config})
+}
+
+//export gio_onCursorUpdate
+func gio_onCursorUpdate(h C.uintptr_t) {
+	w := windowFor(h)
+	windowReapplyCursor(w.cursor)
 }
 
 //export gio_onChangeScreen

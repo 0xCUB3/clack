@@ -38,6 +38,7 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 // fullScreenTransition is a Clack patch (CLACK_PATCHES.md §32): the window
 // is entering or leaving full screen, and counts as visible meanwhile.
 @property BOOL fullScreenTransition;
+@property (strong) NSTrackingArea *cursorTrackingArea;
 @end
 
 // AppKit's undocumented hook for the parts of a view under a transparent
@@ -362,6 +363,20 @@ static void handleMouse(GioView *view, NSEvent *event, int typ, CGFloat dx, CGFl
 }
 - (void)viewDidMoveToWindow {
 	gio_onAttached(self.handle, self.window != nil ? 1 : 0);
+}
+- (void)updateTrackingAreas {
+	[super updateTrackingAreas];
+	if (self.cursorTrackingArea != nil) {
+		[self removeTrackingArea:self.cursorTrackingArea];
+	}
+	NSTrackingAreaOptions opts = NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+	self.cursorTrackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+	[self addTrackingArea:self.cursorTrackingArea];
+}
+- (void)cursorUpdate:(NSEvent *)event {
+	if (self.handle != 0 && self.window != nil) {
+		gio_onCursorUpdate(self.handle);
+	}
 }
 - (void)mouseDown:(NSEvent *)event {
 	handleMouse(self, event, MOUSE_DOWN, 0, 0);

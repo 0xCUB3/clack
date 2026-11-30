@@ -280,6 +280,16 @@ func windowSetCursor(from, to pointer.Cursor) pointer.Cursor {
 	return to
 }
 
+// windowReapplyCursor forces AppKit to show cur again even when Go's cached
+// cursor has not changed (for example after AppKit's cursorUpdate:, focus
+// changes, or window style/title updates reset NSCursor to arrowCursor).
+func windowReapplyCursor(cur pointer.Cursor) {
+	if cur == pointer.CursorNone {
+		return // NSCursor hide/unhide is reference-counted; already hidden
+	}
+	C.gio_setCursor(C.NSUInteger(macosCursorID[cur]))
+}
+
 func (w *window) wakeup() {
 	runOnMain(func() {
 		w.loop.Wakeup()
